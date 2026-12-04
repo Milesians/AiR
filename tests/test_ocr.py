@@ -69,6 +69,9 @@ class OcrMappingTest(unittest.TestCase):
         self.assertIn("BLOCKER", result.body)
         self.assertIn("src/Service.java:42-48", result.body)
         self.assertIn("另有 1 条低于 `major` 级别的提示已省略", result.body)
+        self.assertIn("foo.bar();", result.raw_report)
+        self.assertIn("Javadoc 参数名不一致。", result.raw_report)
+        self.assertIn("[low][documentation]", result.raw_report)
 
     def test_skips_notification_when_only_minor_findings(self) -> None:
         payload = {

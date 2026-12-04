@@ -141,7 +141,8 @@ class RunTest(unittest.TestCase):
 
             run(target, config)
 
-        gitlab_class.assert_not_called()
+        gitlab_class.return_value.send_commit_comment.assert_called_once_with(notify_result, target)
+        gitlab_class.return_value.send.assert_not_called()
         issue_class.return_value.sync.assert_called_once_with(notify_result, target, [open_issue])
         dingtalk_class.return_value.send.assert_called_once_with(
             notify_result,

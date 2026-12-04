@@ -107,6 +107,7 @@ def run(target: ReviewTarget, config: AppConfig, *, dry_run: bool = False) -> Re
             logger.warning("GitLab MR 评论推送失败或未配置")
         logger.info("当前为 MR 模式，跳过 GitLab Issue 看板同步")
     else:
+        GitLabChannel(config).send_commit_comment(result, target)
         issue_channel = GitLabIssueChannel(config)
         open_issues = issue_channel.fetch_open_issues()
         issue_report = issue_channel.sync(result, target, open_issues)

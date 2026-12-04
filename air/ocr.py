@@ -115,6 +115,72 @@ def _render_summary_body(
     return "\n".join(lines)
 
 
+def _render_raw_ocr_report(payload: dict[str, Any]) -> str:
+    """将 OpenCodeReview JSON 完整还原为保留全部原文与代码片段的 Markdown 报告"""
+    lines: list[str] = []
+    message = str(payload.get("message") or "").strip()
+    summary = payload.get("summary")
+    summary_dict = summary if isinstance(summary, dict) else {}
+    llm = payload.get("llm")
+    llm_dict = llm if isinstance(llm, dict) else {}
+
+    meta_parts: list[str] = []
+    if model := str(llm_dict.get("model") or "").strip():
+        meta_parts.append(f"模型 `{model}`")
+    files_reviewed = summary_dict.get("files_reviewed")
+    if isinstance(files_reviewed, int):
+        meta_parts.append(f"审核文件 {files_reviewed} 个")
+    raw_comments = payload.get("comments")
+    comments_list = raw_comments if isinstance(raw_comments, list) else []
+    meta_parts.append(f"评论 {len(comments_list)} 条")
+    if elapsed := str(summary_dict.get("elapsed") or "").strip():
+        meta_parts.append(f"耗时 {elapsed}")
+    total_tokens = summary_dict.get("total_tokens")
+    if isinstance(total_tokens, int) and total_tokens > 0:
+        meta_parts.append(f"Tokens {total_tokens}")
+
+    if message:
+        lines.append(f"**{message}**")
+        lines.append("")
+    if meta_parts:
+        lines.append(f"- 统计：{' · '.join(meta_parts)}")
+
+    if not comments_list:
+        return "\n".join(lines).strip()
+
+    for idx, item in enumerate(comments_list, 1):
+        if not isinstance(item, dict):
+            continue
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        path = str(item.get("path") or "(全局)").strip()
+        start_line = item.get("start_line")
+        end_line = item.get("end_line")
+        loc = path
+        if isinstance(start_line, int) and start_line > 0:
+            if isinstance(end_line, int) and end_line > start_line:
+                loc = f"{path}:{start_line}-{end_line}"
+            else:
+                loc = f"{path}:{start_line}"
+        raw_sev = str(item.get("severity") or "unknown").strip()
+        raw_cat = str(item.get("category") or "").strip()
+        tag = f"[{raw_sev}]" + (f"[{raw_cat}]" if raw_cat else "")
+
+        lines.append("")
+        lines.append(f"### {idx}. `{tag}` `{loc}`")
+        existing_code = str(item.get("existing_code") or "").rstrip("\n")
+        if existing_code:
+            lines.append("")
+            lines.append("```")
+            lines.append(existing_code)
+            lines.append("```")
+        lines.append("")
+        lines.append(content)
+
+    return "\n".join(lines).strip()
+
+
 def parse_ocr_payload(
     payload: dict[str, Any],
     notify_min_severity: ReviewSeverity = "major",
@@ -166,9 +232,11 @@ def parse_ocr_payload(
         for comment in comments
     )
     body = _render_summary_body(comments, summary_dict, notify_min_severity)
+    raw_report = _render_raw_ocr_report(payload)
 
     return ReviewResult(
         body=body,
+        raw_report=raw_report,
         comments=comments,
         resolved_issues=[],
         should_notify=should_notify,

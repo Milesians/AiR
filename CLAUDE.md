@@ -40,7 +40,7 @@ uvx pyright
 3. `parse_ocr_payload()` 将 OCR 4 级严重度映射为 AiR 3 级（`critical`/`high` → `blocker`、`medium` → `major`、`low`/`info` → `minor`），按 `AIR_NOTIFY_MIN_SEVERITY`（默认 `major`）确定性计算 `should_notify`，并生成中文 Markdown 摘要 `body`。
 4. 若开启 `--dry-run`，打印摘要后直接返回；否则按模式执行闭环通道：
    - MR 模式（存在 `CI_MERGE_REQUEST_IID`）：调用 `air/channels/gitlab_mr.py:GitLabChannel.send()` 通过 Discussions / Notes API 发布行内或普通评论，跳过 GitLab Issue 看板；
-   - 非 MR 模式（Push / 手动 `--commit` / `--from --to`）：调用 `air/channels/gitlab_issues.py:GitLabIssueChannel.sync()` 按 `AIR_ISSUE_MIN_SEVERITY`（默认 `major`）建单、指纹去重、过滤 `air::dismissed` 并指派提交人；
+   - 非 MR 模式（Push / 手动 `--commit` / `--from --to`）：先调用 `GitLabChannel.send_commit_comment()` 将完整 OCR 原文发布到目标 commit 评论（`POST /repository/commits/:sha/comments`），再调用 `air/channels/gitlab_issues.py:GitLabIssueChannel.sync()` 按 `AIR_ISSUE_MIN_SEVERITY`（默认 `major`）建单、指纹去重、过滤 `air::dismissed` 并指派提交人；
    - `air/channels/dingtalk.py:DingtalkChannel.send()`：达到 `should_notify` 时，优先走企业内部应用群互动卡片（通讯录 `org_email` 自动 `@责任人`）并在非 MR 模式下将 `outTrackId` 写回新建 Issue 元数据，失败或未配置时降级自定义 Webhook。
 
 ### 模块一览

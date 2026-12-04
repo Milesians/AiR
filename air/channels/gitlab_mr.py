@@ -8,6 +8,7 @@ import requests
 
 from air.models import ReviewComment, ReviewLine, ReviewResult
 from air.config import AppConfig
+from air.target import ReviewTarget
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +345,43 @@ class GitLabChannel:
         except ValueError:
             logger.error("GitLab %s响应不是有效 JSON", description)
             return None
+
+    def send_commit_comment(self, result: ReviewResult, target: ReviewTarget) -> bool:
+        """非 MR 模式下将 OCR 完整审查原文发布为目标 commit 评论"""
+        if self.config.gitlab_merge_request_iid:
+            return False
+
+        if not target.after_sha:
+            logger.warning("缺少 commit SHA，跳过 GitLab Commit 评论")
+            return False
+
+        if not all((
+            self.config.gitlab_api_url,
+            self.config.gitlab_token,
+            self.config.gitlab_project_id,
+        )):
+            logger.debug("GitLab Commit 评论配置不完整，跳过发送")
+            return False
+
+        report = result.raw_report.strip() or result.body.strip()
+        if not report:
+            logger.info("OCR 审查正文为空，跳过 GitLab Commit 评论")
+            return False
+
+        parts = ["## AiR Code Review（OCR 原文）", _AI_NOTICE]
+        if target.has_range and target.before_sha:
+            parts.append(
+                f"审查区间：`{target.before_sha[:8]}..{target.after_sha[:8]}`（共 {len(target.commits)} 个提交）"
+            )
+        parts.append(report)
+        note = "\n\n".join(parts)
+
+        url = (
+            f"{self.config.gitlab_api_url}/projects/{self.config.gitlab_project_id}"
+            f"/repository/commits/{target.after_sha}/comments"
+        )
+        logger.info("准备发布 GitLab Commit 评论：sha=%s, note=%d字符", target.after_sha[:8], len(note))
+        return self._post_json(url, {"note": note}, "Commit 评论")
 
     def _post_discussion(self, body: str, position: dict[str, object]) -> bool:
         logger.info(

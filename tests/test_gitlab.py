@@ -420,6 +420,54 @@ class GitLabChannelTest(unittest.TestCase):
 
         self.assertFalse(ok)
 
+    def test_posts_raw_ocr_report_to_commit_comments_in_push_mode(self) -> None:
+        from air.target import ReviewTarget
+
+        config = AppConfig(
+            gitlab_api_url="https://gitlab.example.com/api/v4",
+            gitlab_token="secret-token",
+            gitlab_project_id="12",
+            gitlab_merge_request_iid="",
+        )
+        target = ReviewTarget(commits=["abc12345def"], after_sha="abc12345def")
+        result = ReviewResult(
+            body="摘要",
+            raw_report="**Review complete: 1 finding(s).**\n\n### 1. `[low][documentation]` `a.java:10`\n\n原文详情",
+            should_notify=False,
+        )
+
+        with patch(
+            "air.channels.gitlab_mr.requests.post",
+            return_value=_response(201),
+        ) as post:
+            ok = GitLabChannel(config).send_commit_comment(result, target)
+
+        self.assertTrue(ok)
+        post.assert_called_once()
+        self.assertEqual(
+            post.call_args.args[0],
+            "https://gitlab.example.com/api/v4/projects/12/repository/commits/abc12345def/comments",
+        )
+        note = post.call_args.kwargs["json"]["note"]
+        self.assertIn("AiR Code Review（OCR 原文）", note)
+        self.assertIn("原文详情", note)
+
+    def test_skips_commit_comment_in_mr_mode(self) -> None:
+        from air.target import ReviewTarget
+
+        config = AppConfig(
+            gitlab_api_url="https://gitlab.example.com/api/v4",
+            gitlab_token="secret-token",
+            gitlab_project_id="12",
+            gitlab_merge_request_iid="34",
+        )
+        target = ReviewTarget(commits=["abc123"], after_sha="abc123")
+        with patch("air.channels.gitlab_mr.requests.post") as post:
+            ok = GitLabChannel(config).send_commit_comment(ReviewResult(raw_report="原文"), target)
+
+        self.assertFalse(ok)
+        post.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

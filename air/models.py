@@ -100,6 +100,7 @@ class ReviewResult(BaseModel):
     """审查结果
 
     `body` 作为钉钉通知正文和 MR 回退正文。
+    `raw_report` 保留 OCR 完整原始审查报告（含全部级别评论与代码片段），用于 Commit 评论发布。
     `comments` 是用于 GitLab MR 与 Issue 看板的结构化评论。
     `should_notify` 由确定性严重级别阈值决定是否推送钉钉。
     """
@@ -107,6 +108,7 @@ class ReviewResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     body: str = ""
+    raw_report: str = ""
     comments: list[ReviewComment] = Field(default_factory=list)
     resolved_issues: list[ResolvedIssue] = Field(default_factory=list)
     should_notify: bool = True

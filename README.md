@@ -96,7 +96,7 @@ air [--commit SHA | --from REF --to REF] [--rule PATH] [--dry-run]
     │      默认 >= major 才触发建单与钉钉通知（过滤低优文档提示）
     └─ 4. 下游闭环输出（air/channels/）
            ├─ MR 模式：GitLab MR 行内 Discussions / 普通 Notes（不重复建 Issue）
-           ├─ Push / 手动模式：GitLab Issue 自动建单 + 指纹去重 + 指派提交人
+           ├─ Push / Commit 模式：GitLab Commit 评论发布 OCR 原文 + GitLab Issue 建单去重
            └─ 钉钉企业应用群互动卡片（通讯录 org_email 自动 @责任人）/ Webhook 降级
 ```
 
