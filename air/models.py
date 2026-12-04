@@ -112,3 +112,5 @@ class ReviewResult(BaseModel):
     comments: list[ReviewComment] = Field(default_factory=list)
     resolved_issues: list[ResolvedIssue] = Field(default_factory=list)
     should_notify: bool = True
+    files_reviewed: int | None = None
+    elapsed: str = ""

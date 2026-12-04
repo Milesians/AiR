@@ -240,12 +240,18 @@ def parse_ocr_payload(
     body = _render_summary_body(comments, summary_dict, notify_min_severity)
     raw_report = _render_raw_ocr_report(payload)
 
+    raw_files = summary_dict.get("files_reviewed")
+    files_reviewed = raw_files if isinstance(raw_files, int) and not isinstance(raw_files, bool) and raw_files >= 0 else None
+    elapsed = str(summary_dict.get("elapsed") or "").strip()
+
     return ReviewResult(
         body=body,
         raw_report=raw_report,
         comments=comments,
         resolved_issues=[],
         should_notify=should_notify,
+        files_reviewed=files_reviewed,
+        elapsed=elapsed,
     )
 
 

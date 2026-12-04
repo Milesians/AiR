@@ -4,56 +4,291 @@ import hmac
 import json
 import logging
 import time
-from urllib.parse import urlencode
+from typing import Any
+from urllib.parse import quote, urlencode
 
 import requests
 
-from air.config import AppConfig
-from air.contacts import AtResult, Contact, parse_contacts, resolve_at
 from air.channels.dingtalk_app import DingtalkAppClient, MentionMap
 from air.channels.gitlab_issues import IssueSyncReport
-from air.models import ReviewResult, meets_severity
-from air.target import ReviewTarget
+from air.config import AppConfig, NotifyLevel
+from air.contacts import AtResult, Contact, parse_contacts, resolve_at
+from air.models import ReviewComment, ReviewResult, ReviewSeverity, meets_severity
+from air.target import CommitInfo, ReviewTarget
 
 logger = logging.getLogger(__name__)
 
+_MAX_COMMITS_SHOWN = 5
+
+_SEVERITY_RANK: dict[ReviewSeverity, int] = {
+    "blocker": 0,
+    "major": 1,
+    "minor": 2,
+}
+
+_SEVERITY_BADGE: dict[ReviewSeverity, str] = {
+    "blocker": "🔴 阻塞",
+    "major": "🟠 严重",
+    "minor": "🟡 建议",
+}
+
+_SEVERITY_NAME: dict[ReviewSeverity, str] = {
+    "blocker": "阻塞",
+    "major": "严重",
+    "minor": "建议",
+}
+
+_HEADER_EMOJI: dict[str, str] = {
+    "blocker": "🔴",
+    "major": "🟠",
+    "minor": "🟡",
+    "": "✅",
+}
+
+_TITLE_PREFIX: dict[str, str] = {
+    "blocker": "[阻塞]",
+    "major": "[严重]",
+    "minor": "[建议]",
+    "": "✅",
+}
+
+_CATEGORY_LABELS: dict[str, str] = {
+    "bug": "缺陷",
+    "security": "安全",
+    "performance": "性能",
+    "maintainability": "可维护性",
+    "documentation": "文档",
+    "style": "风格",
+    "logic": "逻辑",
+    "concurrency": "并发",
+    "reliability": "可靠性",
+    "correctness": "正确性",
+    "error-handling": "异常处理",
+    "error_handling": "异常处理",
+    "testing": "测试",
+    "test": "测试",
+    "design": "设计",
+    "architecture": "架构",
+    "readability": "可读性",
+    "refactor": "重构",
+    "compatibility": "兼容性",
+    "data": "数据",
+    "database": "数据库",
+    "sql": "SQL",
+}
+
+
+def _short_project_name(project_name: str) -> str:
+    """提取简短仓库名（如 amazon-server/amazon-retail -> amazon-retail）"""
+    cleaned = project_name.strip().strip("/")
+    if not cleaned:
+        return ""
+    return cleaned.rsplit("/", 1)[-1]
+
 
 def _highest_severity(result: ReviewResult) -> str:
-    """提取评论中的最高严重级别（仅返回 blocker / major，无则为空）"""
+    """提取评论中的最高严重级别（blocker / major / minor，无问题返回空串）"""
+    if not result.comments:
+        return ""
     if any(comment.severity == "blocker" for comment in result.comments):
         return "blocker"
-    if any(meets_severity(comment.severity, "major") for comment in result.comments):
+    if any(comment.severity == "major" for comment in result.comments):
         return "major"
+    return "minor"
+
+
+def _build_title(result: ReviewResult, project_name: str = "") -> str:
+    """构造钉钉会话列表预览标题"""
+    severity = _highest_severity(result)
+    prefix = _TITLE_PREFIX[severity]
+    short_name = _short_project_name(project_name)
+    if short_name:
+        return f"{prefix} Code Review · {short_name}"
+    return f"{prefix} Code Review"
+
+
+def _format_category(category: str) -> str:
+    """将常见英文分类映射为简洁中文标签"""
+    cleaned = category.strip()
+    if not cleaned:
+        return ""
+    return _CATEGORY_LABELS.get(cleaned.lower(), cleaned)
+
+
+def _format_commit_line(ci: CommitInfo, gitlab_project_url: str = "") -> str:
+    """渲染单条提交概览（不附带冗余时区时间戳）"""
+    base_url = gitlab_project_url.strip().rstrip("/")
+    sha_text = f"[{ci.short_sha}]({base_url}/-/commit/{ci.sha})" if base_url else ci.short_sha
+    subject = " ".join(ci.subject.split())
+    parts = [f"**{sha_text}**"]
+    if subject:
+        parts.append(subject)
+    line = " ".join(parts)
+    if ci.author.strip():
+        line = f"{line} · {ci.author.strip()}"
+    return line
+
+
+def _format_stats_line(result: ReviewResult) -> str:
+    """渲染审查结论与非零级别统计行"""
+    meta: list[str] = []
+    if result.files_reviewed is not None:
+        meta.append(f"{result.files_reviewed} 个文件")
+    if result.elapsed.strip():
+        meta.append(result.elapsed.strip())
+    if not result.comments:
+        return f"审查通过，未发现问题 · {' · '.join(meta)}" if meta else "审查通过，未发现问题"
+
+    counts: dict[ReviewSeverity, int] = {"blocker": 0, "major": 0, "minor": 0}
+    for comment in result.comments:
+        counts[comment.severity] += 1
+
+    non_zero = [
+        f"{_SEVERITY_NAME[sev]} {counts[sev]}"
+        for sev in ("blocker", "major", "minor")
+        if counts[sev] > 0
+    ]
+    breakdown = f"（{' · '.join(non_zero)}）" if non_zero else ""
+    if meta:
+        sep = "· " if breakdown else " · "
+        return f"发现 **{len(result.comments)}** 条问题{breakdown}{sep}{' · '.join(meta)}"
+    return f"发现 **{len(result.comments)}** 条问题{breakdown}"
+
+
+def _collect_at_line(
+    result: ReviewResult,
+    target: ReviewTarget,
+    at: AtResult | None,
+    mentions: MentionMap | None,
+    mention_by_id: bool,
+) -> str:
+    """收集并去重 @提醒文本；0 条问题时永远返回空串"""
+    if not result.comments:
+        return ""
+
+    commit_tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(token: str) -> None:
+        if token and token not in seen:
+            seen.add(token)
+            commit_tokens.append(token)
+
+    if mentions and mentions.commit_users:
+        ordered_shas = [ci.sha for ci in target.commit_infos] or list(mentions.commit_users.keys())
+        for sha in ordered_shas:
+            for user in mentions.commit_users.get(sha, []):
+                _add(f"@{user.userid}" if mention_by_id else f"@{user.name or user.userid}")
+    elif at and at.commit_phones:
+        ordered_shas = [ci.sha for ci in target.commit_infos] or list(at.commit_phones.keys())
+        for sha in ordered_shas:
+            for phone in at.commit_phones.get(sha, []):
+                _add(f"@{phone}")
+
+    if commit_tokens:
+        return f"请关注 {' '.join(commit_tokens)}"
+
+    fallback_tokens: list[str] = []
+    if mentions and mentions.fallback_users:
+        for user in mentions.fallback_users:
+            token = f"@{user.userid}" if mention_by_id else f"@{user.name or user.userid}"
+            if token not in seen:
+                seen.add(token)
+                fallback_tokens.append(token)
+    elif at and at.fallback_phones:
+        for phone in at.fallback_phones:
+            token = f"@{phone}"
+            if token not in seen:
+                seen.add(token)
+                fallback_tokens.append(token)
+
+    if fallback_tokens:
+        return f"请相关维护者关注 {' '.join(fallback_tokens)}"
     return ""
 
 
-def _extract_title(body: str, severity: str = "") -> str:
-    """从 Agent 正文中提取钉钉消息标题。"""
-    base = "Code Review 结果"
-    for line in body.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        title = stripped.lstrip("#").strip()
-        if title:
-            base = title
-        break
-    if severity == "blocker":
-        return f"[BLOCKER] {base}"
-    if severity == "major":
-        return f"[MAJOR] {base}"
-    return base
+def _format_comment_location(
+    comment: ReviewComment,
+    gitlab_project_url: str = "",
+    ref_sha: str = "",
+) -> str:
+    """渲染简短文件名与行号；具备 GitLab 项目地址时生成可直达代码行的链接"""
+    path = (comment.new_path or comment.old_path or "").strip()
+    if not path:
+        return ""
+
+    filename = path.rsplit("/", 1)[-1]
+    start = (
+        (comment.start_line.new_line or comment.start_line.old_line)
+        if comment.start_line is not None
+        else None
+    )
+    end = (
+        (comment.end_line.new_line or comment.end_line.old_line)
+        if comment.end_line is not None and comment.end_line != comment.start_line
+        else None
+    )
+
+    if start and end:
+        label = f"{filename}:{start}-{end}"
+        anchor = f"#L{start}-{end}"
+    elif start:
+        label = f"{filename}:{start}"
+        anchor = f"#L{start}"
+    else:
+        label = filename
+        anchor = ""
+
+    base_url = gitlab_project_url.strip().rstrip("/")
+    sha = ref_sha.strip()
+    if base_url and sha:
+        encoded_path = quote(path.lstrip("/"), safe="/")
+        return f"[{label}]({base_url}/-/blob/{sha}/{encoded_path}{anchor})"
+    return f"**{label}**"
+
+
+def _format_finding(
+    index: int,
+    comment: ReviewComment,
+    gitlab_project_url: str = "",
+    ref_sha: str = "",
+) -> str:
+    """渲染单条审查问题：独立标题行 + 文件链接 + 正文段落"""
+    badge = _SEVERITY_BADGE[comment.severity]
+    category = _format_category(comment.category)
+    head = f"**{index}. {badge} · {category}**" if category else f"**{index}. {badge}**"
+
+    loc = _format_comment_location(comment, gitlab_project_url=gitlab_project_url, ref_sha=ref_sha)
+    header_block = f"{head}  \n📄 {loc}" if loc else head
+    body = comment.body.strip()
+    return f"{header_block}\n\n{body}" if body else header_block
 
 
 def _format_issue_section(issue_report: IssueSyncReport) -> str:
-    """构建 GitLab Issue 闭环追踪摘要段落"""
-    lines = ["### GitLab Issue 追踪", ""]
+    """构建 GitLab Issue 闭环追踪段落"""
+    lines = ["**GitLab Issue 追踪**"]
     for ref in issue_report.created:
-        lines.append(f"- 新建：[`#{ref.iid}` {ref.title}]({ref.web_url})")
+        lines.append(f"- 新建：[#{ref.iid} {ref.title}]({ref.web_url})")
     for ref in issue_report.closed:
         suffix = f"（{ref.reason}）" if ref.reason else ""
-        lines.append(f"- 已自动关闭：[`#{ref.iid}` {ref.title}]({ref.web_url}){suffix}")
-    return "\n".join(lines)
+        lines.append(f"- 已关闭：[#{ref.iid} {ref.title}]({ref.web_url}){suffix}")
+    return "  \n".join(lines)
+
+
+def _format_report_link(
+    gitlab_project_url: str,
+    target: ReviewTarget,
+    merge_request_iid: str = "",
+) -> str:
+    """生成直达 GitLab 完整审查报告（MR 或 Commit 评论）的底部链接"""
+    base_url = gitlab_project_url.strip().rstrip("/")
+    if not base_url:
+        return ""
+    if merge_request_iid.strip():
+        return f"[查看 MR 完整审查 →]({base_url}/-/merge_requests/{merge_request_iid.strip()})"
+    if target.after_sha.strip():
+        return f"[查看完整审查报告 →]({base_url}/-/commit/{target.after_sha.strip()})"
+    return ""
 
 
 def _format_message(
@@ -64,55 +299,85 @@ def _format_message(
     issue_report: IssueSyncReport | None = None,
     mentions: MentionMap | None = None,
     mention_by_id: bool = False,
+    *,
+    gitlab_project_url: str = "",
+    merge_request_iid: str = "",
+    notify_min_severity: NotifyLevel = "all",
 ) -> str:
-    sections: list[str] = []
-
+    """渲染适配钉钉 Markdown 的紧凑、层次分明审查消息"""
     severity = _highest_severity(result)
-    severity_badge = ""
-    if severity == "blocker":
-        severity_badge = " 🔴 `[BLOCKER]`"
-    elif severity == "major":
-        severity_badge = " 🟠 `[MAJOR]`"
+    emoji = _HEADER_EMOJI[severity]
+    short_name = _short_project_name(project_name)
+    header = f"#### {emoji} Code Review · {short_name}" if short_name else f"#### {emoji} Code Review"
 
-    if project_name.strip():
-        sections.append(f"### 项目\n\n`{project_name.strip()}`{severity_badge}")
-    elif severity_badge:
-        sections.append(severity_badge.strip())
-
-    # 涉及的提交信息
+    quote_lines: list[str] = []
     if target.commit_infos:
-        lines = ["### 涉及提交", ""]
-        for ci in target.commit_infos:
-            line = f"- `{ci.short_sha}` {ci.subject} — {ci.author}（{ci.date}）"
-            if mentions and ci.sha in mentions.commit_users:
-                at_tokens = [
-                    f"@{u.userid}" if mention_by_id else f"@{u.name or u.userid}"
-                    for u in mentions.commit_users[ci.sha]
-                ]
-                line = f"{line} {' '.join(at_tokens)}"
-            elif at and ci.sha in at.commit_phones:
-                at_text = " ".join(f"@{phone}" for phone in at.commit_phones[ci.sha])
-                line = f"{line} {at_text}"
-            lines.append(line)
-        sections.append("\n".join(lines).strip())
+        shown = target.commit_infos[:_MAX_COMMITS_SHOWN]
+        for ci in shown:
+            quote_lines.append(_format_commit_line(ci, gitlab_project_url=gitlab_project_url))
+        overflow = len(target.commit_infos) - len(shown)
+        if overflow > 0:
+            quote_lines.append(f"其余 {overflow} 个提交已折叠（共 {len(target.commit_infos)} 个）")
 
-    body = result.body.strip()
-    if body:
-        sections.append(body)
+    # 判断是否为自定义自由正文（非 OCR 空结果），避免无评论的纯文本调用被覆盖
+    raw_body = result.body.strip()
+    is_custom_body = (
+        not result.comments
+        and result.files_reviewed is None
+        and bool(raw_body)
+        and not raw_body.startswith("## Code Review 摘要")
+    )
+    if not is_custom_body:
+        quote_lines.append(_format_stats_line(result))
+
+    at_line = _collect_at_line(result, target, at, mentions, mention_by_id)
+    if at_line:
+        quote_lines.append(at_line)
+
+    sections: list[str] = [header]
+    if quote_lines:
+        quote_block = "  \n".join(f"> {line}" for line in quote_lines)
+        sections.append(quote_block)
+
+    if result.comments:
+        if notify_min_severity == "all":
+            display_comments = list(result.comments)
+        else:
+            filtered = [c for c in result.comments if meets_severity(c.severity, notify_min_severity)]
+            display_comments = filtered or list(result.comments)
+        display_comments.sort(key=lambda c: _SEVERITY_RANK[c.severity])
+
+        findings = [
+            _format_finding(
+                idx,
+                comment,
+                gitlab_project_url=gitlab_project_url,
+                ref_sha=target.after_sha,
+            )
+            for idx, comment in enumerate(display_comments, 1)
+        ]
+        suppressed = len(result.comments) - len(display_comments)
+        if suppressed > 0:
+            findings.append(f"> 另有 {suppressed} 条低于 {notify_min_severity} 级别的提示已省略")
+
+        sections.append("---")
+        sections.extend(findings)
+    elif is_custom_body:
+        sections.append(raw_body)
 
     if issue_report and issue_report.has_changes:
+        sections.append("---")
         sections.append(_format_issue_section(issue_report))
 
-    # 没有匹配到提交人时，在末尾 @ maintainer
-    if mentions and mentions.fallback_users:
-        at_tokens = [
-            f"@{u.userid}" if mention_by_id else f"@{u.name or u.userid}"
-            for u in mentions.fallback_users
-        ]
-        sections.append(f"> 请相关维护者关注 {' '.join(at_tokens)}")
-    elif at and at.fallback_phones:
-        at_text = " ".join(f"@{phone}" for phone in at.fallback_phones)
-        sections.append(f"> 请相关维护者关注 {at_text}")
+    if result.comments:
+        report_link = _format_report_link(
+            gitlab_project_url=gitlab_project_url,
+            target=target,
+            merge_request_iid=merge_request_iid,
+        )
+        if report_link:
+            sections.append("---")
+            sections.append(report_link)
 
     return "\n\n".join(section for section in sections if section)
 
@@ -154,14 +419,21 @@ class DingtalkChannel:
             logger.info("本次结果未达到钉钉通知阈值，跳过发送")
             return False
 
-        contacts = self._load_contacts()
-        severity = _highest_severity(result)
-        title = _extract_title(result.body, severity=severity)
+        should_at = bool(result.comments)
+        if not should_at:
+            logger.info("本次审查未发现问题，消息不 @任何人")
+
+        contacts = self._load_contacts() if should_at else []
+        title = _build_title(result, self.config.project_name)
         app_client = DingtalkAppClient(self.config) if self.config.dingtalk_app_configured else None
 
         # 优先使用企业内部应用向群发送互动卡片 / 群消息
         if self.config.dingtalk_app_group_configured and app_client is not None:
-            mentions = app_client.resolve_mentions(target.commit_infos, contacts)
+            mentions = (
+                app_client.resolve_mentions(target.commit_infos, contacts)
+                if should_at
+                else None
+            )
             content = _format_message(
                 result,
                 target,
@@ -169,12 +441,15 @@ class DingtalkChannel:
                 issue_report=issue_report,
                 mentions=mentions,
                 mention_by_id=False,
+                gitlab_project_url=self.config.gitlab_project_url,
+                merge_request_iid=self.config.gitlab_merge_request_iid,
+                notify_min_severity=self.config.notify_min_severity,
             )
             if self.config.dingtalk_card_template_id:
                 track_id = app_client.send_group_card(
                     title,
                     content,
-                    at_user_ids=mentions.at_user_ids,
+                    at_user_ids=mentions.at_user_ids if mentions else {},
                 )
                 if track_id:
                     self.last_card_track_id = track_id
@@ -193,7 +468,7 @@ class DingtalkChannel:
             logger.warning("钉钉 Webhook URL 与企业应用群配置均未完整配置，跳过发送")
             return False
 
-        logger.info("准备发送钉钉 Webhook 通知：body=%d字符", len(result.body))
+        logger.info("准备发送钉钉 Webhook 通知：comments=%d", len(result.comments))
 
         url = self.config.dingtalk_webhook_url
         if self.config.dingtalk_webhook_secret:
@@ -204,16 +479,20 @@ class DingtalkChannel:
 
         at_result: AtResult | None = None
         mentions_for_webhook: MentionMap | None = None
-        if contacts:
-            at_result = resolve_at(contacts, target.commit_infos)
-            if at_result.all_phones:
-                logger.info("钉钉 @mention 手机号：%s", at_result.all_phones)
+        if should_at:
+            if contacts:
+                at_result = resolve_at(contacts, target.commit_infos)
+                if at_result.all_phones:
+                    logger.info("钉钉 @mention 手机号：%s", at_result.all_phones)
 
-        if (not at_result or not at_result.commit_phones) and app_client is not None:
-            mentions_for_webhook = app_client.resolve_mentions(target.commit_infos, contacts)
-            if mentions_for_webhook.at_user_ids:
-                logger.info("钉钉 @mention userId：%s", list(mentions_for_webhook.at_user_ids.keys()))
-                at_result = None
+            if (not at_result or not at_result.commit_phones) and app_client is not None:
+                mentions_for_webhook = app_client.resolve_mentions(target.commit_infos, contacts)
+                if mentions_for_webhook.at_user_ids:
+                    logger.info(
+                        "钉钉 @mention userId：%s",
+                        list(mentions_for_webhook.at_user_ids.keys()),
+                    )
+                    at_result = None
 
         content = _format_message(
             result,
@@ -223,16 +502,20 @@ class DingtalkChannel:
             issue_report=issue_report,
             mentions=mentions_for_webhook,
             mention_by_id=True,
+            gitlab_project_url=self.config.gitlab_project_url,
+            merge_request_iid=self.config.gitlab_merge_request_iid,
+            notify_min_severity=self.config.notify_min_severity,
         )
         logger.debug("钉钉消息完整内容：\n%s", content)
 
-        at_payload: dict = {"isAtAll": False}
-        if mentions_for_webhook and mentions_for_webhook.at_user_ids:
-            at_payload["atUserIds"] = list(mentions_for_webhook.at_user_ids.keys())
-        else:
-            at_payload["atMobiles"] = at_result.all_phones if at_result else []
+        at_payload: dict[str, Any] = {"isAtAll": False}
+        if should_at:
+            if mentions_for_webhook and mentions_for_webhook.at_user_ids:
+                at_payload["atUserIds"] = list(mentions_for_webhook.at_user_ids.keys())
+            elif at_result and at_result.all_phones:
+                at_payload["atMobiles"] = at_result.all_phones
 
-        payload: dict = {
+        payload: dict[str, Any] = {
             "msgtype": "markdown",
             "markdown": {
                 "title": title,

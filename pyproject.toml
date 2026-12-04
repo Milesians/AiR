@@ -1,6 +1,6 @@
 [project]
 name = "air"
-version = "0.2.2"
+version = "0.2.3"
 description = "AI Code Review closure runner powered by OpenCodeReview (ocr)"
 requires-python = ">=3.13"
 dependencies = [

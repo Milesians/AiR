@@ -49,6 +49,8 @@ class OcrMappingTest(unittest.TestCase):
         result = parse_ocr_payload(payload, notify_min_severity="major")
 
         self.assertTrue(result.should_notify)
+        self.assertEqual(result.files_reviewed, 7)
+        self.assertEqual(result.elapsed, "1m20s")
         self.assertEqual(len(result.comments), 2)
         first = result.comments[0]
         self.assertEqual(first.severity, "blocker")
