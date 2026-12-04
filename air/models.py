@@ -1,4 +1,37 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+ReviewSeverity = Literal["blocker", "major", "minor"]
+
+_SEVERITY_ORDER: dict[ReviewSeverity, int] = {
+    "minor": 1,
+    "major": 2,
+    "blocker": 3,
+}
+
+_OCR_SEVERITY_MAP: dict[str, ReviewSeverity] = {
+    "critical": "blocker",
+    "high": "blocker",
+    "blocker": "blocker",
+    "medium": "major",
+    "major": "major",
+    "low": "minor",
+    "minor": "minor",
+    "info": "minor",
+}
+
+
+def meets_severity(severity: ReviewSeverity, minimum: ReviewSeverity) -> bool:
+    """判断严重级别是否达到或超过阈值"""
+    return _SEVERITY_ORDER[severity] >= _SEVERITY_ORDER[minimum]
+
+
+def map_ocr_severity(raw: str | None) -> ReviewSeverity:
+    """将 OpenCodeReview 的严重级别映射为 AiR 严重级别"""
+    if not raw:
+        return "minor"
+    return _OCR_SEVERITY_MAP.get(raw.strip().lower(), "minor")
 
 
 class ReviewLine(BaseModel):
@@ -22,6 +55,11 @@ class ReviewComment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     body: str = Field(min_length=1)
+    title: str | None = Field(default=None, min_length=1)
+    severity: ReviewSeverity = "minor"
+    category: str = ""
+    existing_code: str = ""
+    existing_issue_iid: int | None = Field(default=None, gt=0)
     old_path: str | None = Field(default=None, min_length=1)
     new_path: str | None = Field(default=None, min_length=1)
     start_line: ReviewLine | None = None
@@ -49,16 +87,26 @@ class ReviewComment(BaseModel):
         return self.end_line is not None and self.end_line != self.start_line
 
 
+class ResolvedIssue(BaseModel):
+    """待关闭的历史 AiR Issue 记录"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    iid: int = Field(gt=0)
+    reason: str = Field(min_length=1)
+
+
 class ReviewResult(BaseModel):
     """审查结果
 
-    `body` 会被直接作为钉钉通知正文透传。
-    `comments` 是用于 GitLab MR 的结构化评论；为空时 GitLab 回退发送 `body`。
-    `should_notify` 由 LLM 判断本次结果是否值得发送钉钉通知；MR 评论不受此字段影响。
+    `body` 作为钉钉通知正文和 MR 回退正文。
+    `comments` 是用于 GitLab MR 与 Issue 看板的结构化评论。
+    `should_notify` 由确定性严重级别阈值决定是否推送钉钉。
     """
 
     model_config = ConfigDict(extra="forbid")
 
     body: str = ""
     comments: list[ReviewComment] = Field(default_factory=list)
+    resolved_issues: list[ResolvedIssue] = Field(default_factory=list)
     should_notify: bool = True

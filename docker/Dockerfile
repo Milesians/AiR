@@ -1,61 +1,35 @@
-FROM node:24-slim
+FROM python:3.13-slim-trixie
+
+ARG OCR_VERSION=v1.14.8
+ARG TARGETARCH=amd64
 
 # 设置时区为东八区
 ENV TZ=Asia/Shanghai
 RUN ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" >/etc/timezone
 
-# 安装系统依赖，完成后清理仅安装时需要的包
+# 安装基础依赖（Debian Trixie 自带 Git >= 2.47，满足 OpenCodeReview 要求）
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       wget apt-transport-https gpg ca-certificates \
-    && mkdir -p /etc/apt/keyrings \
-    && wget -qO - https://packages.adoptium.net/artifactory/api/gpg/key/public \
-       | gpg --dearmor -o /etc/apt/keyrings/adoptium.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb bookworm main" \
-       > /etc/apt/sources.list.d/adoptium.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-       tzdata git curl bash jq openssl gettext-base \
-       temurin-25-jdk \
-    && apt-get purge -y --auto-remove wget apt-transport-https gpg \
-    && rm -rf /var/lib/apt/lists/*
+       tzdata git curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory '*'
+
+# 安装 OpenCodeReview (ocr) 单文件二进制
+RUN curl -fsSL "https://github.com/alibaba/open-code-review/releases/download/${OCR_VERSION}/opencodereview-linux-${TARGETARCH}" \
+    -o /usr/local/bin/ocr \
+    && chmod +x /usr/local/bin/ocr \
+    && ocr --version
 
 # 安装 uv
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
-RUN ln -s "$(dirname $(dirname $(readlink -f /usr/bin/java)))" /usr/lib/jvm/default-jdk
-ENV JAVA_HOME=/usr/lib/jvm/default-jdk
+WORKDIR /app
+COPY pyproject.toml uv.lock /app/
+COPY air/ /app/air/
+COPY rules/ /app/rules/
 
-# 安装 jdtls (Eclipse JDT Language Server)
-RUN curl -fsSL "https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz" \
-    -o /tmp/jdtls.tar.gz \
-    && mkdir -p /opt/jdtls \
-    && tar -xzf /tmp/jdtls.tar.gz -C /opt/jdtls \
-    && rm /tmp/jdtls.tar.gz \
-    && chmod +x /opt/jdtls/bin/jdtls
-ENV PATH="/opt/jdtls/bin:${PATH}"
+RUN uv sync --frozen --no-dev \
+    && ln -sf /app/.venv/bin/air /usr/local/bin/air
 
-# 安装 Claude Code（需 root 写入 /usr/local/lib/node_modules）
-RUN npm install -g @anthropic-ai/claude-code
-
-# 创建非 root 用户，避免 claude --dangerously-skip-permissions 拒绝 root 执行
-RUN useradd -m -s /bin/bash air
-
-USER air
-WORKDIR /home/air/app
-
-# 将 preset 目录下的 skills/commands/agents 合并到用户目录供 Claude Code 识别
-COPY --chown=air:air prese[t]/ /home/air/.claude/
-
-# 复制项目源码并安装依赖（含项目本身，生成 .venv/bin/air 入口）
-COPY --chown=air:air pyproject.toml uv.lock /home/air/app/
-COPY --chown=air:air air/ /home/air/app/air/
-RUN uv sync
-RUN uv tool install mcp-atlassian
-
-USER root
-RUN ln -sf /home/air/app/.venv/bin/air /usr/local/bin/air
-
-USER air
-ENV PATH="/home/air/app/.venv/bin:/home/air/.local/bin:${PATH}"
+ENV PATH="/app/.venv/bin:${PATH}"

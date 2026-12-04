@@ -2,7 +2,13 @@ import unittest
 
 from pydantic import ValidationError
 
-from air.flows.code_review.result import ReviewComment, ReviewLine, ReviewResult
+from air.models import (
+    ResolvedIssue,
+    ReviewComment,
+    ReviewLine,
+    ReviewResult,
+    meets_severity,
+)
 
 
 class ReviewResultTest(unittest.TestCase):
@@ -13,7 +19,41 @@ class ReviewResultTest(unittest.TestCase):
 
         self.assertEqual(result.body, "## 结论\n\nLGTM")
         self.assertEqual(result.comments, [])
+        self.assertEqual(result.resolved_issues, [])
         self.assertFalse(result.should_notify)
+
+    def test_supports_severity_title_existing_issue_and_resolved_issues(self) -> None:
+        self.assertTrue(meets_severity("blocker", "major"))
+        self.assertTrue(meets_severity("major", "major"))
+        self.assertFalse(meets_severity("minor", "major"))
+
+        result = ReviewResult.model_validate(
+            {
+                "body": "发现问题",
+                "comments": [
+                    {
+                        "title": "缺少权限校验",
+                        "body": "接口未校验租户隔离",
+                        "severity": "blocker",
+                        "existing_issue_iid": 12,
+                    }
+                ],
+                "resolved_issues": [
+                    {"iid": 9, "reason": "已补充空值保护"},
+                ],
+            }
+        )
+
+        self.assertEqual(result.comments[0].title, "缺少权限校验")
+        self.assertEqual(result.comments[0].severity, "blocker")
+        self.assertEqual(result.comments[0].existing_issue_iid, 12)
+        self.assertEqual(result.resolved_issues, [ResolvedIssue(iid=9, reason="已补充空值保护")])
+
+    def test_defaults_comment_severity_to_minor(self) -> None:
+        comment = ReviewComment(body="命名建议")
+        self.assertEqual(comment.severity, "minor")
+        self.assertIsNone(comment.title)
+        self.assertIsNone(comment.existing_issue_iid)
 
     def test_accepts_general_single_line_and_multiline_comments(self) -> None:
         result = ReviewResult(

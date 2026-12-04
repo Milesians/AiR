@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from air.shared.config import AppConfig, _resolve_project_name
+from air.config import AppConfig, _resolve_project_name
 
 
 class AppConfigTest(unittest.TestCase):
@@ -22,64 +22,80 @@ class AppConfigTest(unittest.TestCase):
             with patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(_resolve_project_name(temp_dir), expected)
 
-    def test_auto_enables_jira_mcp_for_server_pat(self) -> None:
+    def test_maps_existing_anthropic_ci_vars_for_ocr(self) -> None:
         with patch.dict(
             os.environ,
             {
-                "JIRA_URL": "http://jira.example.com",
-                "JIRA_PERSONAL_TOKEN": "secret-token",
+                "ANTHROPIC_BASE_URL": "https://api-inference.modelscope.cn/",
+                "ANTHROPIC_AUTH_TOKEN": "tok-ant",
+                "ANTHROPIC_MODEL": "moonshotai/Kimi-K2.5",
             },
             clear=True,
         ):
             config = AppConfig()
 
-        self.assertTrue(config.jira_mcp_enabled)
-        self.assertEqual(config.jira_mcp_command, "uv")
-        self.assertEqual(config.jira_mcp_args, ["tool", "run", "mcp-atlassian"])
+        self.assertTrue(config.ocr_env_llm_configured)
+        self.assertEqual(config.ocr_llm_url, "https://api-inference.modelscope.cn")
+        self.assertEqual(config.ocr_llm_api_key, "tok-ant")
+        self.assertEqual(config.ocr_llm_model, "moonshotai/Kimi-K2.5")
+        self.assertEqual(config.ocr_llm_protocol, "anthropic")
+        self.assertEqual(config.ocr_language, "Chinese")
 
-    def test_can_disable_jira_mcp_explicitly(self) -> None:
+    def test_maps_existing_openai_ci_vars_for_ocr(self) -> None:
         with patch.dict(
             os.environ,
             {
-                "AIR_JIRA_MCP_ENABLED": "false",
-                "JIRA_URL": "http://jira.example.com",
-                "JIRA_PERSONAL_TOKEN": "secret-token",
+                "OPENAI_BASE_URL": "https://new-api.nhsoftcloud.com/v1/",
+                "OPENAI_API_KEY": "tok-oai",
+                "OPENAI_MODEL": "deepseek-v3",
             },
             clear=True,
         ):
             config = AppConfig()
 
-        self.assertFalse(config.jira_mcp_enabled)
+        self.assertTrue(config.ocr_env_llm_configured)
+        self.assertEqual(config.ocr_llm_url, "https://new-api.nhsoftcloud.com/v1")
+        self.assertEqual(config.ocr_llm_api_key, "tok-oai")
+        self.assertEqual(config.ocr_llm_model, "deepseek-v3")
+        self.assertEqual(config.ocr_llm_protocol, "openai")
 
-    def test_parses_custom_jira_mcp_args(self) -> None:
+    def test_prefers_explicit_ocr_env_vars_over_anthropic(self) -> None:
         with patch.dict(
             os.environ,
             {
-                "AIR_JIRA_MCP_ENABLED": "true",
-                "AIR_JIRA_MCP_COMMAND": "uvx",
-                "AIR_JIRA_MCP_ARGS": "--python=3.13 mcp-atlassian",
+                "OCR_LLM_URL": "http://127.0.0.1:3425",
+                "OCR_LLM_TOKEN": "tok-ocr",
+                "OCR_LLM_MODEL": "my-model",
+                "OCR_USE_ANTHROPIC": "true",
+                "ANTHROPIC_BASE_URL": "https://ignored.example.com",
+                "ANTHROPIC_AUTH_TOKEN": "ignored",
+                "AIR_OCR_EFFORT": "high",
+                "AIR_OCR_TIMEOUT": "10",
+                "AIR_OCR_MAX_TOKENS_BUDGET": "400000",
+                "AIR_NOTIFY_MIN_SEVERITY": "blocker",
             },
             clear=True,
         ):
             config = AppConfig()
 
-        self.assertEqual(config.jira_mcp_command, "uvx")
-        self.assertEqual(config.jira_mcp_args, ["--python=3.13", "mcp-atlassian"])
+        self.assertEqual(config.ocr_llm_url, "http://127.0.0.1:3425")
+        self.assertEqual(config.ocr_llm_api_key, "tok-ocr")
+        self.assertEqual(config.ocr_llm_model, "my-model")
+        self.assertEqual(config.ocr_llm_protocol, "anthropic")
+        self.assertEqual(config.ocr_effort, "high")
+        self.assertEqual(config.ocr_timeout_minutes, 10)
+        self.assertEqual(config.ocr_max_tokens_budget, 400000)
+        self.assertEqual(config.notify_min_severity, "blocker")
 
-    def test_cleans_mistyped_jira_url(self) -> None:
-        with patch.dict(
-            os.environ,
-            {
-                "JIRA_URL": 'http://jira.example.com:8080",',
-                "JIRA_PERSONAL_TOKEN": "secret-token",
-            },
-            clear=True,
-        ):
+    def test_reuses_host_ocr_config_when_no_llm_env_set(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
             config = AppConfig()
 
-        self.assertEqual(config.jira_url, "http://jira.example.com:8080")
+        self.assertFalse(config.ocr_env_llm_configured)
+        self.assertEqual(config.ocr_language, "Chinese")
+        self.assertEqual(config.notify_min_severity, "major")
 
-    def test_loads_gitlab_merge_request_config(self) -> None:
+    def test_loads_gitlab_merge_request_and_issue_config(self) -> None:
         with patch.dict(
             os.environ,
             {
@@ -97,6 +113,73 @@ class AppConfigTest(unittest.TestCase):
         self.assertEqual(config.gitlab_token, "secret-token")
         self.assertEqual(config.gitlab_project_id, "12")
         self.assertEqual(config.gitlab_merge_request_iid, "34")
+        self.assertTrue(config.gitlab_issue_enabled)
+        self.assertEqual(config.gitlab_issue_project_id, "12")
+        self.assertEqual(config.gitlab_issue_token, "secret-token")
+        self.assertTrue(config.gitlab_issue_configured)
+
+    def test_loads_gitlab_issue_central_board(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "CI_API_V4_URL": "https://gitlab.example.com/api/v4",
+                "GITLAB_TOKEN": "mr-token",
+                "CI_PROJECT_ID": "10",
+                "CI_PROJECT_URL": "https://gitlab.example.com/group/demo/",
+                "CI_COMMIT_BRANCH": "develop",
+                "AIR_ISSUE_PROJECT_ID": "99",
+                "AIR_ISSUE_TOKEN": "board-token",
+                "AIR_ISSUE_MIN_SEVERITY": "blocker",
+            },
+            clear=True,
+        ):
+            config = AppConfig()
+
+        self.assertTrue(config.gitlab_issue_configured)
+        self.assertEqual(config.gitlab_issue_project_id, "99")
+        self.assertEqual(config.gitlab_issue_token, "board-token")
+        self.assertEqual(config.gitlab_project_url, "https://gitlab.example.com/group/demo")
+        self.assertEqual(config.gitlab_commit_branch, "develop")
+        self.assertEqual(config.gitlab_issue_min_severity, "blocker")
+
+    def test_can_disable_gitlab_issue_explicitly(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "CI_API_V4_URL": "https://gitlab.example.com/api/v4",
+                "GITLAB_TOKEN": "secret-token",
+                "CI_PROJECT_ID": "10",
+                "AIR_GITLAB_ISSUE_ENABLED": "false",
+            },
+            clear=True,
+        ):
+            config = AppConfig()
+
+        self.assertFalse(config.gitlab_issue_enabled)
+        self.assertFalse(config.gitlab_issue_configured)
+
+    def test_loads_dingtalk_enterprise_app_group_config(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "DINGTALK_CLIENT_ID": "ding-id",
+                "DINGTALK_CLIENT_SECRET": "ding-secret",
+                "DINGTALK_OPEN_CONVERSATION_ID": "cidGroup==",
+                "DINGTALK_CARD_TEMPLATE_ID": "tpl.schema",
+                "DINGTALK_CARD_STREAMING": "false",
+                "DINGTALK_DEPT_IDS": "666006008, 100751040",
+                "DINGTALK_FALLBACK_USER_IDS": "u1, u2",
+            },
+            clear=True,
+        ):
+            config = AppConfig()
+
+        self.assertTrue(config.dingtalk_app_configured)
+        self.assertTrue(config.dingtalk_app_group_configured)
+        self.assertEqual(config.dingtalk_robot_code, "ding-id")
+        self.assertFalse(config.dingtalk_card_streaming)
+        self.assertEqual(config.dingtalk_dept_ids, ["666006008", "100751040"])
+        self.assertEqual(config.dingtalk_fallback_user_ids, ["u1", "u2"])
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@ from typing import Any
 
 import requests
 
-from air.flows.code_review.result import ReviewComment, ReviewLine, ReviewResult
-from air.shared.config import AppConfig
+from air.models import ReviewComment, ReviewLine, ReviewResult
+from air.config import AppConfig
 
 logger = logging.getLogger(__name__)
 

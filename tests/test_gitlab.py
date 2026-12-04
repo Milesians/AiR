@@ -4,13 +4,13 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from air.flows.code_review.gitlab import (
+from air.channels.gitlab_mr import (
     GitLabChannel,
     _build_line_range,
     _parse_diff_lines,
 )
-from air.flows.code_review.result import ReviewComment, ReviewLine, ReviewResult
-from air.shared.config import AppConfig
+from air.models import ReviewComment, ReviewLine, ReviewResult
+from air.config import AppConfig
 
 API_URL = "https://gitlab.example.com/api/v4"
 MR_URL = f"{API_URL}/projects/12/merge_requests/34"
@@ -112,7 +112,7 @@ class GitLabChannelTest(unittest.TestCase):
     def test_skips_non_merge_request_pipeline(self) -> None:
         channel = GitLabChannel(AppConfig(gitlab_merge_request_iid=""))
 
-        with patch("air.flows.code_review.gitlab.requests.post") as post:
+        with patch("air.channels.gitlab_mr.requests.post") as post:
             ok = channel.send(ReviewResult(body="LGTM", should_notify=False))
 
         self.assertFalse(ok)
@@ -121,7 +121,7 @@ class GitLabChannelTest(unittest.TestCase):
     def test_skips_when_token_is_missing(self) -> None:
         channel = GitLabChannel(_config(gitlab_token=""))
 
-        with patch("air.flows.code_review.gitlab.requests.post") as post:
+        with patch("air.channels.gitlab_mr.requests.post") as post:
             ok = channel.send(ReviewResult(body="发现 1 个问题"))
 
         self.assertFalse(ok)
@@ -131,7 +131,7 @@ class GitLabChannelTest(unittest.TestCase):
         channel = GitLabChannel(_config())
 
         with patch(
-            "air.flows.code_review.gitlab.requests.post",
+            "air.channels.gitlab_mr.requests.post",
             return_value=_response(201),
         ) as post:
             ok = channel.send(ReviewResult(body="LGTM", should_notify=False))
@@ -158,9 +158,9 @@ class GitLabChannelTest(unittest.TestCase):
         ])
 
         with (
-            patch("air.flows.code_review.gitlab.requests.get") as get,
+            patch("air.channels.gitlab_mr.requests.get") as get,
             patch(
-                "air.flows.code_review.gitlab.requests.post",
+                "air.channels.gitlab_mr.requests.post",
                 return_value=_response(201),
             ) as post,
         ):
@@ -182,11 +182,11 @@ class GitLabChannelTest(unittest.TestCase):
 
         with (
             patch(
-                "air.flows.code_review.gitlab.requests.get",
+                "air.channels.gitlab_mr.requests.get",
                 return_value=_versions_response(),
             ) as get,
             patch(
-                "air.flows.code_review.gitlab.requests.post",
+                "air.channels.gitlab_mr.requests.post",
                 return_value=_response(201),
             ) as post,
         ):
@@ -234,11 +234,11 @@ class GitLabChannelTest(unittest.TestCase):
 
         with (
             patch(
-                "air.flows.code_review.gitlab.requests.get",
+                "air.channels.gitlab_mr.requests.get",
                 return_value=_versions_response(),
             ),
             patch(
-                "air.flows.code_review.gitlab.requests.post",
+                "air.channels.gitlab_mr.requests.post",
                 return_value=_response(201),
             ) as post,
         ):
@@ -269,7 +269,7 @@ class GitLabChannelTest(unittest.TestCase):
 
         with (
             patch(
-                "air.flows.code_review.gitlab.requests.get",
+                "air.channels.gitlab_mr.requests.get",
                 side_effect=[
                     _versions_response(),
                     _response(200, {"diffs": [{
@@ -282,7 +282,7 @@ class GitLabChannelTest(unittest.TestCase):
                 ],
             ) as get,
             patch(
-                "air.flows.code_review.gitlab.requests.post",
+                "air.channels.gitlab_mr.requests.post",
                 return_value=_response(201),
             ) as post,
         ):
@@ -323,7 +323,7 @@ class GitLabChannelTest(unittest.TestCase):
 
         with (
             patch(
-                "air.flows.code_review.gitlab.requests.get",
+                "air.channels.gitlab_mr.requests.get",
                 side_effect=[
                     _versions_response(),
                     _response(200, {"diffs": [{
@@ -334,7 +334,7 @@ class GitLabChannelTest(unittest.TestCase):
                 ],
             ),
             patch(
-                "air.flows.code_review.gitlab.requests.post",
+                "air.channels.gitlab_mr.requests.post",
                 return_value=_response(201),
             ) as post,
         ):
@@ -366,11 +366,11 @@ class GitLabChannelTest(unittest.TestCase):
 
         with (
             patch(
-                "air.flows.code_review.gitlab.requests.get",
+                "air.channels.gitlab_mr.requests.get",
                 return_value=_versions_response(),
             ),
             patch(
-                "air.flows.code_review.gitlab.requests.post",
+                "air.channels.gitlab_mr.requests.post",
                 side_effect=[_response(201), _response(400, text="line not found"), _response(201)],
             ) as post,
         ):
@@ -396,11 +396,11 @@ class GitLabChannelTest(unittest.TestCase):
 
         with (
             patch(
-                "air.flows.code_review.gitlab.requests.get",
+                "air.channels.gitlab_mr.requests.get",
                 return_value=_response(500, text="server error"),
             ),
             patch(
-                "air.flows.code_review.gitlab.requests.post",
+                "air.channels.gitlab_mr.requests.post",
                 return_value=_response(201),
             ) as post,
         ):
@@ -413,7 +413,7 @@ class GitLabChannelTest(unittest.TestCase):
 
     def test_returns_false_when_note_request_fails(self) -> None:
         with patch(
-            "air.flows.code_review.gitlab.requests.post",
+            "air.channels.gitlab_mr.requests.post",
             side_effect=requests.RequestException("network error"),
         ):
             ok = GitLabChannel(_config()).send(ReviewResult(body="发现 1 个问题"))
