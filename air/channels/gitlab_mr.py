@@ -222,7 +222,8 @@ class GitLabChannel:
             return False
 
         if not result.comments:
-            return self._post_note(result.body)
+            logger.info("本次审查未发现问题，跳过 GitLab MR 评论")
+            return False
 
         general_comments = [comment.body for comment in result.comments if not comment.is_inline]
         inline_comments = [comment for comment in result.comments if comment.is_inline]
@@ -349,6 +350,10 @@ class GitLabChannel:
     def send_commit_comment(self, result: ReviewResult, target: ReviewTarget) -> bool:
         """非 MR 模式下将 OCR 完整审查原文发布为目标 commit 评论"""
         if self.config.gitlab_merge_request_iid:
+            return False
+
+        if not result.comments:
+            logger.info("本次审查未发现问题，跳过 GitLab Commit 评论")
             return False
 
         if not target.after_sha:

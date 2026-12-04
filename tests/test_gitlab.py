@@ -127,29 +127,14 @@ class GitLabChannelTest(unittest.TestCase):
         self.assertFalse(ok)
         post.assert_not_called()
 
-    def test_posts_legacy_body_to_merge_request_notes_api(self) -> None:
+    def test_skips_mr_comment_when_no_findings(self) -> None:
         channel = GitLabChannel(_config())
 
-        with patch(
-            "air.channels.gitlab_mr.requests.post",
-            return_value=_response(201),
-        ) as post:
-            ok = channel.send(ReviewResult(body="LGTM", should_notify=False))
+        with patch("air.channels.gitlab_mr.requests.post") as post:
+            ok = channel.send(ReviewResult(body="LGTM", comments=[], should_notify=False))
 
-        self.assertTrue(ok)
-        post.assert_called_once_with(
-            f"{MR_URL}/notes",
-            json={
-                "body": (
-                    "## AiR Code Review\n\n"
-                    "> 本评论由 **AiR** 自动生成并发布。GitLab 显示的评论用户仅为 "
-                    "Access Token 所属账号，不代表该用户本人发布。\n\n"
-                    "LGTM"
-                )
-            },
-            headers=HEADERS,
-            timeout=30,
-        )
+        self.assertFalse(ok)
+        post.assert_not_called()
 
     def test_aggregates_general_comments_into_one_note(self) -> None:
         result = ReviewResult(body="完整钉钉正文", comments=[
@@ -416,7 +401,9 @@ class GitLabChannelTest(unittest.TestCase):
             "air.channels.gitlab_mr.requests.post",
             side_effect=requests.RequestException("network error"),
         ):
-            ok = GitLabChannel(_config()).send(ReviewResult(body="发现 1 个问题"))
+            ok = GitLabChannel(_config()).send(
+                ReviewResult(body="发现 1 个问题", comments=[ReviewComment(body="发现 1 个问题")])
+            )
 
         self.assertFalse(ok)
 
@@ -433,6 +420,7 @@ class GitLabChannelTest(unittest.TestCase):
         result = ReviewResult(
             body="摘要",
             raw_report="**Review complete: 1 finding(s).**\n\n### 1. `[low][documentation]` `a.java:10`\n\n原文详情",
+            comments=[ReviewComment(body="原文详情")],
             should_notify=False,
         )
 
@@ -451,6 +439,29 @@ class GitLabChannelTest(unittest.TestCase):
         note = post.call_args.kwargs["json"]["note"]
         self.assertIn("AiR Code Review（OCR 原文）", note)
         self.assertIn("原文详情", note)
+
+    def test_skips_commit_comment_when_no_findings(self) -> None:
+        from air.target import ReviewTarget
+
+        config = AppConfig(
+            gitlab_api_url="https://gitlab.example.com/api/v4",
+            gitlab_token="secret-token",
+            gitlab_project_id="12",
+            gitlab_merge_request_iid="",
+        )
+        target = ReviewTarget(commits=["abc12345def"], after_sha="abc12345def")
+        result = ReviewResult(
+            body="审查通过",
+            raw_report="**Review complete: 0 finding(s).**",
+            comments=[],
+            should_notify=True,
+        )
+
+        with patch("air.channels.gitlab_mr.requests.post") as post:
+            ok = GitLabChannel(config).send_commit_comment(result, target)
+
+        self.assertFalse(ok)
+        post.assert_not_called()
 
     def test_skips_commit_comment_in_mr_mode(self) -> None:
         from air.target import ReviewTarget

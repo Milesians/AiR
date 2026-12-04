@@ -103,7 +103,7 @@ def run(target: ReviewTarget, config: AppConfig, *, dry_run: bool = False) -> Re
     issue_report = None
     if config.gitlab_merge_request_iid:
         gitlab_ok = GitLabChannel(config).send(result)
-        if not gitlab_ok:
+        if not gitlab_ok and result.comments:
             logger.warning("GitLab MR 评论推送失败或未配置")
         logger.info("当前为 MR 模式，跳过 GitLab Issue 看板同步")
     else:
