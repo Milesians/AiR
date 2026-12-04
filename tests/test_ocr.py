@@ -96,9 +96,23 @@ class OcrMappingTest(unittest.TestCase):
     def test_handles_empty_findings(self) -> None:
         result = parse_ocr_payload({"summary": {"files_reviewed": 3}, "comments": []})
 
-        self.assertFalse(result.should_notify)
+        self.assertTrue(result.should_notify)
         self.assertEqual(result.comments, [])
         self.assertIn("未发现明显问题", result.body)
+
+    def test_default_notify_all_shows_all_severities_without_suppressing(self) -> None:
+        payload = {
+            "summary": {"files_reviewed": 2, "comments": 2},
+            "comments": [
+                {"path": "a.java", "start_line": 1, "severity": "high", "content": "高危问题"},
+                {"path": "b.java", "start_line": 2, "severity": "low", "content": "低优建议"},
+            ],
+        }
+        result = parse_ocr_payload(payload)
+        self.assertTrue(result.should_notify)
+        self.assertIn("高危问题", result.body)
+        self.assertIn("低优建议", result.body)
+        self.assertNotIn("已省略", result.body)
 
 
 class OcrReviewerTest(unittest.TestCase):

@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from air.config import AppConfig
+from air.config import AppConfig, NotifyLevel
 from air.models import (
     ReviewComment,
     ReviewLine,
@@ -67,7 +67,7 @@ def _format_location(comment: ReviewComment) -> str:
 def _render_summary_body(
     comments: list[ReviewComment],
     summary: dict[str, Any],
-    notify_min_severity: ReviewSeverity,
+    notify_min_severity: NotifyLevel,
 ) -> str:
     """根据 OCR 结构化结果生成确定性的中文 Markdown 摘要"""
     files_reviewed = summary.get("files_reviewed")
@@ -86,8 +86,11 @@ def _render_summary_body(
     for comment in comments:
         counts[comment.severity] += 1
 
-    notifiable = [c for c in comments if meets_severity(c.severity, notify_min_severity)]
-    display_comments = notifiable or comments
+    if notify_min_severity == "all":
+        display_comments = list(comments)
+    else:
+        notifiable = [c for c in comments if meets_severity(c.severity, notify_min_severity)]
+        display_comments = notifiable or list(comments)
     display_comments = sorted(display_comments, key=lambda c: _SEVERITY_RANK[c.severity])
 
     lines = [
@@ -183,7 +186,7 @@ def _render_raw_ocr_report(payload: dict[str, Any]) -> str:
 
 def parse_ocr_payload(
     payload: dict[str, Any],
-    notify_min_severity: ReviewSeverity = "major",
+    notify_min_severity: NotifyLevel = "all",
 ) -> ReviewResult:
     """将 OpenCodeReview JSON 输出映射为 AiR ReviewResult"""
     raw_comments = payload.get("comments")
@@ -227,10 +230,13 @@ def parse_ocr_payload(
 
     summary = payload.get("summary")
     summary_dict = summary if isinstance(summary, dict) else {}
-    should_notify = any(
-        meets_severity(comment.severity, notify_min_severity)
-        for comment in comments
-    )
+    if notify_min_severity == "all":
+        should_notify = True
+    else:
+        should_notify = any(
+            meets_severity(comment.severity, notify_min_severity)
+            for comment in comments
+        )
     body = _render_summary_body(comments, summary_dict, notify_min_severity)
     raw_report = _render_raw_ocr_report(payload)
 

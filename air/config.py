@@ -3,15 +3,18 @@ import logging
 import os
 from pathlib import Path
 import shutil
-from typing import cast
+from typing import Literal, cast
 
 from air.models import ReviewSeverity
 
 logger = logging.getLogger(__name__)
 
+NotifyLevel = Literal["all", "minor", "major", "blocker"]
+
 _TRUE_VALUES = {"1", "true", "yes", "y", "on"}
 _FALSE_VALUES = {"0", "false", "no", "n", "off"}
 _VALID_SEVERITIES = {"blocker", "major", "minor"}
+_VALID_NOTIFY_LEVELS = {"all", "minor", "major", "blocker"}
 
 
 def _mask(value: str, show: int = 4) -> str:
@@ -66,6 +69,17 @@ def _env_severity(key: str, default: ReviewSeverity = "major") -> ReviewSeverity
     if raw in _VALID_SEVERITIES:
         return cast(ReviewSeverity, raw)
     logger.warning("环境变量 %s=%s 不是有效严重级别，使用默认值 %s", key, raw, default)
+    return default
+
+
+def _env_notify_level(key: str, default: NotifyLevel = "all") -> NotifyLevel:
+    """从环境变量解析钉钉通知门槛（all 表示每次审查都发送，不静默）"""
+    raw = os.getenv(key, "").strip().lower()
+    if not raw:
+        return default
+    if raw in _VALID_NOTIFY_LEVELS:
+        return cast(NotifyLevel, raw)
+    logger.warning("环境变量 %s=%s 不是有效通知级别，使用默认值 %s", key, raw, default)
     return default
 
 
@@ -188,9 +202,9 @@ class AppConfig:
     ocr_llm_model: str = field(default="")
     ocr_llm_protocol: str = field(default="")
 
-    # 钉钉通知最低严重级别（默认 major，自动过滤 low/minor）
-    notify_min_severity: ReviewSeverity = field(
-        default_factory=lambda: _env_severity("AIR_NOTIFY_MIN_SEVERITY", "major")
+    # 钉钉通知门槛（默认 all：每次审查都发送，不静默；可设为 minor/major/blocker 按级别过滤）
+    notify_min_severity: NotifyLevel = field(
+        default_factory=lambda: _env_notify_level("AIR_NOTIFY_MIN_SEVERITY", "all")
     )
 
     # GitLab MR 评论

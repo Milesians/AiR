@@ -37,7 +37,7 @@ uvx pyright
    - 若环境配置了 `OCR_LLM_*`、`ANTHROPIC_*` 或 `OPENAI_*`，写入隔离临时 `$HOME/.opencodereview/config.json`（`0600`），不污染宿主机配置；
    - 若未配置模型环境变量，直接复用宿主机 `~/.opencodereview/config.json`；
    - 始终注入 `GIT_CONFIG_COUNT=1` / `safe.directory=*` 避免 CI 容器权限报错。
-3. `parse_ocr_payload()` 将 OCR 4 级严重度映射为 AiR 3 级（`critical`/`high` → `blocker`、`medium` → `major`、`low`/`info` → `minor`），按 `AIR_NOTIFY_MIN_SEVERITY`（默认 `major`）确定性计算 `should_notify`，并生成中文 Markdown 摘要 `body`。
+3. `parse_ocr_payload()` 将 OCR 4 级严重度映射为 AiR 3 级（`critical`/`high` → `blocker`、`medium` → `major`、`low`/`info` → `minor`），按 `AIR_NOTIFY_MIN_SEVERITY`（默认 `all`，全量发送不静默）计算 `should_notify`，并生成中文 Markdown 摘要 `body` 与完整 OCR 原文 `raw_report`。
 4. 若开启 `--dry-run`，打印摘要后直接返回；否则按模式执行闭环通道：
    - MR 模式（存在 `CI_MERGE_REQUEST_IID`）：调用 `air/channels/gitlab_mr.py:GitLabChannel.send()` 通过 Discussions / Notes API 发布行内或普通评论，跳过 GitLab Issue 看板；
    - 非 MR 模式（Push / 手动 `--commit` / `--from --to`）：先调用 `GitLabChannel.send_commit_comment()` 将完整 OCR 原文发布到目标 commit 评论（`POST /repository/commits/:sha/comments`），再调用 `air/channels/gitlab_issues.py:GitLabIssueChannel.sync()` 按 `AIR_ISSUE_MIN_SEVERITY`（默认 `major`）建单、指纹去重、过滤 `air::dismissed` 并指派提交人；

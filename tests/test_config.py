@@ -93,7 +93,7 @@ class AppConfigTest(unittest.TestCase):
 
         self.assertFalse(config.ocr_env_llm_configured)
         self.assertEqual(config.ocr_language, "Chinese")
-        self.assertEqual(config.notify_min_severity, "major")
+        self.assertEqual(config.notify_min_severity, "all")
 
     def test_loads_gitlab_merge_request_and_issue_config(self) -> None:
         with patch.dict(

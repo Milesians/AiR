@@ -138,7 +138,7 @@ tests/                     # 单元测试
 | `AIR_OCR_TIMEOUT` | `0` | OCR 超时预算（分钟，`0` 表示不限制） |
 | `AIR_OCR_MAX_TOKENS_BUDGET` | `0` | OCR 单次审查总 Token 预算上限（`0` 表示不限制） |
 | `AIR_OCR_PROVIDER` / `AIR_OCR_MODEL` | — | 复用宿主机 `ocr` 配置时的临时覆盖 |
-| `AIR_NOTIFY_MIN_SEVERITY` | `major` | 触发钉钉通知的最低严重级别（`blocker` / `major` / `minor`） |
+| `AIR_NOTIFY_MIN_SEVERITY` | `all` | 触发钉钉通知门槛：`all`（默认，每次都发不静默）/ `minor` / `major` / `blocker` |
 | `AIR_ISSUE_MIN_SEVERITY` | `major` | 触发 GitLab Issue 建单的最低严重级别 |
 | `GITLAB_TOKEN` | — | GitLab Access Token（需 `api` 权限） |
 | `AIR_GITLAB_ISSUE_ENABLED` | 自动 | 检测到 `CI_API_V4_URL` + Token + 项目 ID 时自动开启 |
