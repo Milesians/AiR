@@ -158,6 +158,8 @@ class GitLabIssueChannelTest(unittest.TestCase):
             "air.channels.gitlab_issues.requests.request",
             side_effect=[
                 _response(200, []),  # fetch_open_issues
+                _response(200, []),  # members/all?query=张三
+                _response(200, []),  # members/all?query=zhangsan
                 _response(200, []),  # lookup user by email
                 _response(201, {"iid": 88, "web_url": "https://gitlab.example.com/board/-/issues/88"}),
             ],
@@ -166,7 +168,7 @@ class GitLabIssueChannelTest(unittest.TestCase):
             report = channel.sync(result, _target(), existing)
 
         self.assertEqual(req.call_args_list[0].kwargs["params"]["labels"], "AiR,repo::group/demo")
-        create_call = req.call_args_list[2]
+        create_call = req.call_args_list[4]
         self.assertIn("/projects/999/issues", create_call.args[1])
         self.assertIn("repo::group/demo", create_call.kwargs["json"]["labels"])
         self.assertEqual(len(report.created), 1)
@@ -321,6 +323,132 @@ class GitLabIssueChannelTest(unittest.TestCase):
         put_desc = req.call_args_list[1].kwargs["json"]["description"]
         self.assertIn('"card_track_id":"air_card_42"', put_desc)
         self.assertEqual(issues[0].card_track_id, "air_card_42")
+
+    def test_resolves_assignee_from_project_members_by_chinese_name(self) -> None:
+        channel = GitLabIssueChannel(_config())
+        target = ReviewTarget(
+            commits=["abc123"],
+            after_sha="abc123",
+            commit_infos=[
+                CommitInfo(
+                    sha="abc123",
+                    short_sha="abc12345",
+                    author="王凯",
+                    email="wangkai2@cnlemon.net",
+                    date="2026-12-04 10:00:00 +0800",
+                    subject="fix: 修复统计口径",
+                )
+            ],
+        )
+        result = ReviewResult(
+            comments=[ReviewComment(title="高危缺陷", body="缺少判空", severity="major")]
+        )
+
+        with patch(
+            "air.channels.gitlab_issues.requests.request",
+            side_effect=[
+                _response(200, [{"id": 140, "username": "nhsoft.wangk", "name": "王凯", "state": "active"}]),
+                _response(201, {"iid": 50, "web_url": f"{PROJECT_URL}/-/issues/50"}),
+            ],
+        ) as req:
+            report = channel.sync(result, target, [])
+
+        self.assertEqual(len(report.created), 1)
+        self.assertIn("/projects/12/members/all", req.call_args_list[0].args[1])
+        self.assertEqual(req.call_args_list[0].kwargs["params"]["query"], "王凯")
+        self.assertEqual(req.call_args_list[1].kwargs["json"]["assignee_ids"], [140])
+
+    def test_resolves_assignee_by_email_local_suffix_and_contact_regex_terms(self) -> None:
+        contacts_json = (
+            '{"users":[{"email":"baoyinlei@cnlemon.net","phone":"18668068420",'
+            '"regex":"鲍寅磊|baoyinlei","role":"developer"}]}'
+        )
+        channel = GitLabIssueChannel(_config(contacts_json=contacts_json))
+        target = ReviewTarget(
+            commits=["abc123"],
+            after_sha="abc123",
+            commit_infos=[
+                CommitInfo(
+                    sha="abc123",
+                    short_sha="abc12345",
+                    author="baoyinlei",
+                    email="baoyinlei@cnlemon.net",
+                    date="2026-12-04 10:00:00 +0800",
+                    subject="feat: 促销校验",
+                )
+            ],
+        )
+        result = ReviewResult(
+            comments=[ReviewComment(title="高危缺陷", body="缺少校验", severity="blocker")]
+        )
+
+        with patch(
+            "air.channels.gitlab_issues.requests.request",
+            side_effect=[
+                _response(200, []),  # members/all?query=baoyinlei -> 未命中
+                _response(200, [{"id": 216, "username": "nhsoft.baoyl", "name": "鲍寅磊", "state": "active"}]),  # query=鲍寅磊
+                _response(201, {"iid": 51, "web_url": f"{PROJECT_URL}/-/issues/51"}),
+            ],
+        ) as req:
+            report = channel.sync(result, target, [])
+
+        self.assertEqual(len(report.created), 1)
+        self.assertEqual(req.call_args_list[1].kwargs["params"]["query"], "鲍寅磊")
+        self.assertEqual(req.call_args_list[2].kwargs["json"]["assignee_ids"], [216])
+
+    def test_disambiguates_homonym_project_members_by_email_and_skips_when_ambiguous(self) -> None:
+        channel = GitLabIssueChannel(_config())
+        homonyms = [
+            {"id": 139, "username": "nhsoft.huangt", "name": "黄涛", "state": "active"},
+            {"id": 288, "username": "nhsoft.huangtao", "name": "黄涛", "state": "active"},
+        ]
+
+        # 邮箱前缀 huangt 精确命中 nhsoft.huangt
+        target_clear = ReviewTarget(
+            commits=["c1"],
+            after_sha="c1",
+            commit_infos=[
+                CommitInfo(
+                    sha="c1",
+                    short_sha="c1",
+                    author="黄涛",
+                    email="huangt@cnlemon.net",
+                    date="2026-12-04 10:00:00 +0800",
+                    subject="fix: A",
+                )
+            ],
+        )
+        with patch(
+            "air.channels.gitlab_issues.requests.request",
+            return_value=_response(200, homonyms),
+        ):
+            self.assertEqual(channel._resolve_assignee_ids(target_clear), [139])
+
+        # 无关邮箱无法消歧时宁可不指派，避免指错人
+        channel2 = GitLabIssueChannel(_config())
+        target_ambiguous = ReviewTarget(
+            commits=["c2"],
+            after_sha="c2",
+            commit_infos=[
+                CommitInfo(
+                    sha="c2",
+                    short_sha="c2",
+                    author="黄涛",
+                    email="dev@example.com",
+                    date="2026-12-04 10:00:00 +0800",
+                    subject="fix: B",
+                )
+            ],
+        )
+        with patch(
+            "air.channels.gitlab_issues.requests.request",
+            side_effect=[
+                _response(200, homonyms),  # query=黄涛 (重名无法消歧)
+                _response(200, []),  # query=dev
+                _response(200, []),  # /users?search=dev@example.com
+            ],
+        ):
+            self.assertEqual(channel2._resolve_assignee_ids(target_ambiguous), [])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from air.contacts import parse_contacts, resolve_contacts
+from air.contacts import Contact, parse_contacts, resolve_contacts
 from air.models import (
     ReviewComment,
     ReviewLine,
@@ -162,12 +162,66 @@ def _parse_severity_from_labels(labels: list[str]) -> str:
     return ""
 
 
+_REGEX_META_RE = re.compile(r"[.^$*+?{}\[\]\\()]")
+
+
+def _extract_plain_regex_terms(pattern: str) -> list[str]:
+    """从简单字面量正则（如 '鲍寅磊|baoyinlei'）提取可用于成员查询的纯文本关键词"""
+    if not pattern.strip():
+        return []
+    terms: list[str] = []
+    for part in pattern.split("|"):
+        cleaned = part.strip()
+        if len(cleaned) >= 2 and not _REGEX_META_RE.search(cleaned):
+            terms.append(cleaned)
+    return terms
+
+
+def _disambiguate_by_email(
+    candidates: list[dict[str, Any]],
+    email_hints: list[str],
+) -> int | None:
+    """同项目重名成员时，按邮箱前缀与 GitLab username 精确/前缀匹配消歧"""
+    locals_ = [
+        email.split("@", 1)[0].strip().lower()
+        for email in email_hints
+        if "@" in email and email.split("@", 1)[0].strip()
+    ]
+    if not locals_:
+        return None
+
+    exact: list[int] = []
+    prefix: list[int] = []
+    for member in candidates:
+        raw_id = member.get("id")
+        if not isinstance(raw_id, int):
+            continue
+        username = str(member.get("username") or "").strip().lower()
+        if not username:
+            continue
+        tail = username.rsplit(".", 1)[-1]
+        if any(username == local or tail == local for local in locals_):
+            exact.append(raw_id)
+        elif any(
+            len(tail) >= 3 and len(local) >= 3 and (local.startswith(tail) or tail.startswith(local))
+            for local in locals_
+        ):
+            prefix.append(raw_id)
+
+    if len(exact) == 1:
+        return exact[0]
+    if not exact and len(prefix) == 1:
+        return prefix[0]
+    return None
+
+
 class GitLabIssueChannel:
     """GitLab Issue 看板闭环渠道（支持默认对应项目与可选集中看板仓）"""
 
     def __init__(self, config: AppConfig):
         self.config = config
         self._user_cache: dict[str, int | None] = {}
+        self._member_query_cache: dict[str, list[dict[str, Any]]] = {}
 
     @property
     def _is_central_mode(self) -> bool:
@@ -189,6 +243,13 @@ class GitLabIssueChannel:
         return (
             f"{self.config.gitlab_api_url}/projects/"
             f"{self.config.gitlab_issue_project_id}/issues"
+        )
+
+    @property
+    def _members_url(self) -> str:
+        return (
+            f"{self.config.gitlab_api_url}/projects/"
+            f"{self.config.gitlab_issue_project_id}/members/all"
         )
 
     @property
@@ -549,30 +610,136 @@ class GitLabIssueChannel:
         return "\n".join(lines)
 
     def _resolve_assignee_ids(self, target: ReviewTarget) -> list[int]:
+        contacts: list[Contact] = []
+        matched_contacts: list[Contact] = []
         if self.config.contacts_json:
             try:
                 contacts = parse_contacts(self.config.contacts_json)
             except json.JSONDecodeError:
                 logger.warning("AIR_CONTACTS JSON 格式无效，跳过自动指派匹配")
                 contacts = []
+            else:
+                matched_contacts = resolve_contacts(contacts, target.commit_infos)
 
-            for contact in resolve_contacts(contacts, target.commit_infos):
-                if contact.gitlab_username:
-                    user_id = self._lookup_user_by_username(contact.gitlab_username)
-                    if user_id is not None:
-                        return [user_id]
-                if contact.email:
-                    user_id = self._lookup_user_by_email(contact.email)
-                    if user_id is not None:
-                        return [user_id]
-
-        for ci in reversed(target.commit_infos):
-            if ci.email:
-                user_id = self._lookup_user_by_email(ci.email)
+        # 1. 优先使用 AIR_CONTACTS 显式配置的 gitlab_username
+        for contact in matched_contacts:
+            if contact.gitlab_username:
+                user_id = self._lookup_user_by_username(contact.gitlab_username)
                 if user_id is not None:
                     return [user_id]
 
+        # 2. 优先在项目成员（/members/all）中按姓名与邮箱前缀匹配，兼容非管理员 Token 与未公开邮箱
+        email_hints: list[str] = []
+        for ci in reversed(target.commit_infos):
+            if ci.email and ci.email not in email_hints:
+                email_hints.append(ci.email)
+        for contact in matched_contacts:
+            if contact.email and contact.email not in email_hints:
+                email_hints.append(contact.email)
+
+        member_queries: list[str] = []
+        for ci in reversed(target.commit_infos):
+            self._append_unique(member_queries, ci.author)
+        for contact in matched_contacts:
+            self._append_unique(member_queries, contact.name)
+            for literal in _extract_plain_regex_terms(contact.regex):
+                self._append_unique(member_queries, literal)
+        for email in email_hints:
+            local = email.split("@", 1)[0].strip()
+            self._append_unique(member_queries, local)
+
+        for query in member_queries:
+            user_id = self._lookup_project_member(query, email_hints=email_hints)
+            if user_id is not None:
+                logger.info("通过项目成员匹配到 Issue 指派人：query=%s -> user_id=%d", query, user_id)
+                return [user_id]
+
+        # 3. 兜底使用全局邮箱查询（适用于公开邮箱或管理员 Token）
+        for email in email_hints:
+            user_id = self._lookup_user_by_email(email)
+            if user_id is not None:
+                return [user_id]
+
         return []
+
+    @staticmethod
+    def _append_unique(items: list[str], value: str) -> None:
+        cleaned = value.strip()
+        if cleaned and cleaned not in items:
+            items.append(cleaned)
+
+    def _query_project_members(self, query: str) -> list[dict[str, Any]]:
+        norm = query.strip().lower()
+        if not norm:
+            return []
+        if norm in self._member_query_cache:
+            return self._member_query_cache[norm]
+
+        payload = self._request_json(
+            "GET",
+            self._members_url,
+            f"查询项目成员 {query}",
+            params={"query": query.strip(), "per_page": 20},
+        )
+        members: list[dict[str, Any]] = []
+        if isinstance(payload, list):
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                state = str(item.get("state") or "active").strip().lower()
+                if state and state != "active":
+                    continue
+                members.append(item)
+
+        self._member_query_cache[norm] = members
+        return members
+
+    def _lookup_project_member(
+        self,
+        query: str,
+        *,
+        email_hints: list[str] | None = None,
+    ) -> int | None:
+        norm = query.strip().lower()
+        if not norm:
+            return None
+        members = self._query_project_members(query)
+        if not members:
+            return None
+
+        # 1) username 完全匹配
+        exact_username = [
+            m for m in members
+            if isinstance(m.get("id"), int)
+            and str(m.get("username") or "").strip().lower() == norm
+        ]
+        if len(exact_username) == 1:
+            return int(exact_username[0]["id"])
+
+        # 2) username 末段匹配（如 lihw -> nhsoft.lihw）
+        suffix_matches = [
+            m for m in members
+            if isinstance(m.get("id"), int)
+            and str(m.get("username") or "").strip().lower().endswith(f".{norm}")
+        ]
+        if len(suffix_matches) == 1:
+            return int(suffix_matches[0]["id"])
+
+        # 3) 显示姓名（name）完全匹配；同项目重名时按邮箱前缀消歧
+        exact_name = [
+            m for m in members
+            if isinstance(m.get("id"), int)
+            and str(m.get("name") or "").strip().lower() == norm
+        ]
+        if len(exact_name) == 1:
+            return int(exact_name[0]["id"])
+        if len(exact_name) > 1 and email_hints:
+            disambiguated = _disambiguate_by_email(exact_name, email_hints)
+            if disambiguated is not None:
+                return disambiguated
+            logger.warning("项目内存在多个同名成员 '%s' 且无法通过邮箱消歧，跳过自动指派", query)
+
+        return None
 
     def _lookup_user_by_username(self, username: str) -> int | None:
         norm = username.strip().lower()
