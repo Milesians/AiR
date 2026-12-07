@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 
 from dotenv import load_dotenv
 
@@ -10,6 +11,12 @@ from air.channels.gitlab_issues import GitLabIssueChannel
 from air.channels.gitlab_mr import GitLabChannel
 from air.config import AppConfig
 from air.models import ReviewResult
+from air.mr_review import (
+    MrReviewContext,
+    build_mr_background_markdown,
+    build_mr_review_context,
+    filter_mr_result,
+)
 from air.ocr import OcrReviewer
 from air.target import ReviewTarget
 
@@ -82,11 +89,79 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def run(target: ReviewTarget, config: AppConfig, *, dry_run: bool = False) -> ReviewResult:
-    """主流程：OCR 审查 → GitLab MR 评论 → GitLab Issue 建单去重 → 钉钉群卡片/Webhook 推送"""
+def run(
+    target: ReviewTarget,
+    config: AppConfig,
+    *,
+    dry_run: bool = False,
+    auto_mr_range: bool = True,
+) -> ReviewResult:
+    """主流程：MR 轮次决策 → OCR 审查 → 过滤去重 → GitLab MR/Issue → 钉钉群卡片/Webhook 推送"""
     logger.info("AiR 启动：%d 个 commit, after_sha=%s", len(target.commits), target.after_sha)
 
-    result = OcrReviewer(config).review(target)
+    mr_context: MrReviewContext | None = None
+    gitlab_channel: GitLabChannel | None = None
+    effective_target = target
+
+    if not dry_run and config.gitlab_mr_configured:
+        gitlab_channel = GitLabChannel(config)
+        mr_info = gitlab_channel.fetch_mr_info()
+        discussions = gitlab_channel.fetch_mr_discussions()
+        pipelines = gitlab_channel.fetch_mr_pipelines()
+        mr_context = build_mr_review_context(
+            target=target,
+            mr_info=mr_info,
+            discussions=discussions,
+            pipelines=pipelines,
+            current_pipeline_id=config.gitlab_pipeline_id,
+            ci_job_name=config.gitlab_job_name,
+            mr_diff_base_sha=os.getenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", "").strip(),
+            incremental_after_rounds=config.mr_incremental_after_rounds,
+            work_dir=config.work_dir,
+            allow_incremental=auto_mr_range,
+            fetch_succeeded_job_names=gitlab_channel.fetch_pipeline_succeeded_job_names,
+        )
+        effective_target = mr_context.effective_target
+        logger.info(
+            "MR 审查上下文：round=%d, mode=%s, range=%s..%s, 历史意见=%d条, 未解决=%d条",
+            mr_context.round_number,
+            mr_context.review_mode,
+            effective_target.before_sha or "(无)",
+            effective_target.after_sha or "(无)",
+            len(mr_context.historical_comments),
+            len(mr_context.unresolved_comments),
+        )
+
+    if mr_context is not None and mr_context.review_mode == "skip_no_changes":
+        logger.info("第 %d 轮 MR 增量范围无新增改动，跳过 OCR 审查", mr_context.round_number)
+        result = ReviewResult(
+            body=f"## Code Review 摘要\n\n第 {mr_context.round_number} 轮无新增代码改动，已跳过重复审查。",
+            should_notify=(config.notify_min_severity == "all"),
+            files_reviewed=0,
+        )
+    else:
+        background_text = build_mr_background_markdown(mr_context) if mr_context is not None else ""
+        reviewer = OcrReviewer(config)
+        if background_text:
+            result = reviewer.review(effective_target, background_text=background_text)
+        else:
+            result = reviewer.review(effective_target)
+
+        if mr_context is not None:
+            result = filter_mr_result(
+                result,
+                mr_context,
+                ignore_minor_categories=config.mr_ignore_minor_categories,
+                notify_min_severity=config.notify_min_severity,
+            )
+            if mr_context.filtered_noise_count or mr_context.filtered_duplicate_count:
+                logger.info(
+                    "MR 结果过滤完成：忽略噪音=%d条, 去重历史意见=%d条, 保留=%d条",
+                    mr_context.filtered_noise_count,
+                    mr_context.filtered_duplicate_count,
+                    len(result.comments),
+                )
+
     logger.info(
         "审查结束：body=%d字符, comments=%d条, should_notify=%s",
         len(result.body),
@@ -102,15 +177,20 @@ def run(target: ReviewTarget, config: AppConfig, *, dry_run: bool = False) -> Re
     issue_channel: GitLabIssueChannel | None = None
     issue_report = None
     if config.gitlab_merge_request_iid:
-        gitlab_ok = GitLabChannel(config).send(result)
-        if not gitlab_ok and result.comments:
-            logger.warning("GitLab MR 评论推送失败或未配置")
+        if mr_context is None or mr_context.review_mode != "skip_no_changes":
+            channel = gitlab_channel or GitLabChannel(config)
+            if mr_context is not None:
+                gitlab_ok = channel.send(result, mr_context=mr_context)
+            else:
+                gitlab_ok = channel.send(result)
+            if not gitlab_ok and result.comments:
+                logger.warning("GitLab MR 评论推送失败或未配置")
         logger.info("当前为 MR 模式，跳过 GitLab Issue 看板同步")
     else:
-        GitLabChannel(config).send_commit_comment(result, target)
+        GitLabChannel(config).send_commit_comment(result, effective_target)
         issue_channel = GitLabIssueChannel(config)
         open_issues = issue_channel.fetch_open_issues()
-        issue_report = issue_channel.sync(result, target, open_issues)
+        issue_report = issue_channel.sync(result, effective_target, open_issues)
         if issue_report.has_changes or issue_report.skipped_duplicate:
             logger.info(
                 "GitLab Issue 闭环同步：新建=%d, 关闭=%d, 去重跳过=%d",
@@ -126,9 +206,15 @@ def run(target: ReviewTarget, config: AppConfig, *, dry_run: bool = False) -> Re
     logger.info("开始推送钉钉结果")
     dingtalk = DingtalkChannel(config)
     if issue_report and issue_report.has_changes:
-        ok = dingtalk.send(result, target, issue_report=issue_report)
+        if mr_context is not None:
+            ok = dingtalk.send(result, effective_target, issue_report=issue_report, mr_context=mr_context)
+        else:
+            ok = dingtalk.send(result, effective_target, issue_report=issue_report)
     else:
-        ok = dingtalk.send(result, target)
+        if mr_context is not None:
+            ok = dingtalk.send(result, effective_target, mr_context=mr_context)
+        else:
+            ok = dingtalk.send(result, effective_target)
     if ok:
         logger.info("钉钉结果推送完成")
         track_id = getattr(dingtalk, "last_card_track_id", None)
@@ -162,7 +248,12 @@ def main(argv: list[str] | None = None) -> None:
     else:
         target = ReviewTarget.from_ci_env(work_dir=config.work_dir)
 
-    run(target, config, dry_run=args.dry_run)
+    run(
+        target,
+        config,
+        dry_run=args.dry_run,
+        auto_mr_range=not (args.commit or args.from_ref),
+    )
 
 
 if __name__ == "__main__":

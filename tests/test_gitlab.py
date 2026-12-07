@@ -9,8 +9,10 @@ from air.channels.gitlab_mr import (
     _build_line_range,
     _parse_diff_lines,
 )
-from air.models import ReviewComment, ReviewLine, ReviewResult
 from air.config import AppConfig
+from air.models import ReviewComment, ReviewLine, ReviewResult
+from air.mr_review import HistoricalMrComment, MrReviewContext, parse_mr_meta
+from air.target import ReviewTarget
 
 API_URL = "https://gitlab.example.com/api/v4"
 MR_URL = f"{API_URL}/projects/12/merge_requests/34"
@@ -154,12 +156,20 @@ class GitLabChannelTest(unittest.TestCase):
         self.assertTrue(ok)
         get.assert_not_called()
         posted_body = post.call_args.kwargs["json"]["body"]
-        self.assertIn("整体命名不统一\n\n---\n\n模块边界不清晰", posted_body)
+        self.assertEqual(post.call_args.args[0], f"{MR_URL}/notes")
+        self.assertIn("小问题（建议项，不阻塞合入）", posted_body)
+        self.assertIn("整体命名不统一", posted_body)
+        self.assertIn("模块边界不清晰", posted_body)
         self.assertNotIn(result.body, posted_body)
+        meta = parse_mr_meta(posted_body)
+        self.assertEqual(meta["kind"], "mr_note")
+        self.assertEqual(len(meta["findings"]), 2)
 
     def test_posts_added_line_as_diff_discussion(self) -> None:
         result = ReviewResult(body="发现问题", comments=[ReviewComment(
             body="这里缺少输入校验",
+            severity="major",
+            category="bug",
             old_path="app.py",
             new_path="app.py",
             start_line=ReviewLine(new_line=18),
@@ -179,38 +189,42 @@ class GitLabChannelTest(unittest.TestCase):
 
         self.assertTrue(ok)
         get.assert_called_once_with(f"{MR_URL}/versions", headers=HEADERS, timeout=30)
-        post.assert_called_once_with(
-            f"{MR_URL}/discussions",
-            json={
-                "body": (
-                    "> 本评论由 **AiR** 自动生成并发布。GitLab 显示的评论用户仅为 "
-                    "Access Token 所属账号，不代表该用户本人发布。\n\n"
-                    "这里缺少输入校验"
-                ),
-                "position": {
-                    "position_type": "text",
-                    "base_sha": "base-sha",
-                    "start_sha": "start-sha",
-                    "head_sha": "head-sha",
-                    "old_path": "app.py",
-                    "new_path": "app.py",
-                    "new_line": 18,
-                },
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], f"{MR_URL}/discussions")
+        payload = post.call_args.kwargs["json"]
+        self.assertIn("本评论由 **AiR** 自动生成并发布", payload["body"])
+        self.assertIn("[重要问题 · 🟠 MAJOR]", payload["body"])
+        self.assertIn("这里缺少输入校验", payload["body"])
+        meta = parse_mr_meta(payload["body"])
+        self.assertEqual(meta["kind"], "mr_finding")
+        self.assertEqual(meta["severity"], "major")
+        self.assertEqual(meta["path"], "app.py")
+        self.assertEqual(meta["line"], 18)
+        self.assertEqual(
+            payload["position"],
+            {
+                "position_type": "text",
+                "base_sha": "base-sha",
+                "start_sha": "start-sha",
+                "head_sha": "head-sha",
+                "old_path": "app.py",
+                "new_path": "app.py",
+                "new_line": 18,
             },
-            headers=HEADERS,
-            timeout=30,
         )
 
     def test_maps_removed_and_context_lines_to_gitlab_position(self) -> None:
         result = ReviewResult(body="发现问题", comments=[
             ReviewComment(
                 body="删除这一行会破坏兼容性",
+                severity="blocker",
                 old_path="app.py",
                 new_path="app.py",
                 start_line=ReviewLine(old_line=7),
             ),
             ReviewComment(
                 body="上下文位置的问题",
+                severity="major",
                 old_path="app.py",
                 new_path="app.py",
                 start_line=ReviewLine(old_line=9, new_line=10),
@@ -239,6 +253,7 @@ class GitLabChannelTest(unittest.TestCase):
     def test_posts_multiline_range_with_gitlab_line_codes(self) -> None:
         result = ReviewResult(body="发现问题", comments=[ReviewComment(
             body="这一段状态转换不完整",
+            severity="major",
             old_path="old.py",
             new_path="new.py",
             start_line=ReviewLine(old_line=11),
@@ -293,9 +308,10 @@ class GitLabChannelTest(unittest.TestCase):
             },
         })
 
-    def test_downgrades_cross_hunk_range_to_note(self) -> None:
+    def test_downgrades_cross_hunk_range_to_general_discussion(self) -> None:
         result = ReviewResult(body="发现问题", comments=[ReviewComment(
             body="跨 hunk 问题",
+            severity="major",
             old_path="app.py",
             new_path="app.py",
             start_line=ReviewLine(old_line=1, new_line=1),
@@ -327,22 +343,25 @@ class GitLabChannelTest(unittest.TestCase):
 
         self.assertTrue(ok)
         post.assert_called_once()
-        self.assertEqual(post.call_args.args[0], f"{MR_URL}/notes")
-        body = post.call_args.kwargs["json"]["body"]
-        self.assertIn("GitLab 行内定位失败，已降级为普通评论", body)
-        self.assertIn("旧文件第 1 行 / 新文件第 1 行 至 旧文件第 20 行 / 新文件第 20 行", body)
+        self.assertEqual(post.call_args.args[0], f"{MR_URL}/discussions")
+        payload = post.call_args.kwargs["json"]
+        self.assertNotIn("position", payload)
+        self.assertIn("GitLab 行内定位失败，已降级为普通评论", payload["body"])
+        self.assertIn("旧文件第 1 行 / 新文件第 1 行 至 旧文件第 20 行 / 新文件第 20 行", payload["body"])
 
     def test_downgrades_rejected_discussion_without_reposting_successes(self) -> None:
         result = ReviewResult(body="发现问题", comments=[
-            ReviewComment(body="整体问题"),
+            ReviewComment(body="整体小问题", severity="minor"),
             ReviewComment(
                 body="成功的问题",
+                severity="major",
                 old_path="a.py",
                 new_path="a.py",
                 start_line=ReviewLine(new_line=2),
             ),
             ReviewComment(
                 body="过期的问题",
+                severity="blocker",
                 old_path="b.py",
                 new_path="b.py",
                 start_line=ReviewLine(new_line=3),
@@ -356,7 +375,12 @@ class GitLabChannelTest(unittest.TestCase):
             ),
             patch(
                 "air.channels.gitlab_mr.requests.post",
-                side_effect=[_response(201), _response(400, text="line not found"), _response(201)],
+                side_effect=[
+                    _response(201),
+                    _response(400, text="line not found"),
+                    _response(201),
+                    _response(201),
+                ],
             ) as post,
         ):
             ok = GitLabChannel(_config()).send(result)
@@ -364,16 +388,25 @@ class GitLabChannelTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(
             [posted.args[0] for posted in post.call_args_list],
-            [f"{MR_URL}/discussions", f"{MR_URL}/discussions", f"{MR_URL}/notes"],
+            [
+                f"{MR_URL}/discussions",
+                f"{MR_URL}/discussions",
+                f"{MR_URL}/discussions",
+                f"{MR_URL}/notes",
+            ],
         )
-        fallback_body = post.call_args_list[2].kwargs["json"]["body"]
-        self.assertIn("整体问题", fallback_body)
-        self.assertIn("过期的问题", fallback_body)
-        self.assertNotIn("成功的问题", fallback_body)
+        fallback_payload = post.call_args_list[2].kwargs["json"]
+        self.assertNotIn("position", fallback_payload)
+        self.assertIn("过期的问题", fallback_payload["body"])
+        self.assertNotIn("成功的问题", fallback_payload["body"])
+        note_body = post.call_args_list[3].kwargs["json"]["body"]
+        self.assertIn("整体小问题", note_body)
+        self.assertNotIn("成功的问题", note_body)
 
     def test_downgrades_when_diff_version_request_fails(self) -> None:
         result = ReviewResult(body="发现问题", comments=[ReviewComment(
             body="需要保留的问题",
+            severity="major",
             old_path="app.py",
             new_path="app.py",
             start_line=ReviewLine(new_line=2),
@@ -393,8 +426,129 @@ class GitLabChannelTest(unittest.TestCase):
 
         self.assertTrue(ok)
         post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], f"{MR_URL}/discussions")
+        payload = post.call_args.kwargs["json"]
+        self.assertNotIn("position", payload)
+        self.assertIn("需要保留的问题", payload["body"])
+
+    def test_minor_inline_comments_go_to_non_resolvable_note_with_metadata(self) -> None:
+        result = ReviewResult(body="发现问题", comments=[ReviewComment(
+            title="建议补充日志",
+            body="建议在异常分支补充 debug 日志",
+            severity="minor",
+            category="maintainability",
+            old_path="app.py",
+            new_path="app.py",
+            start_line=ReviewLine(new_line=22),
+        )])
+
+        with (
+            patch("air.channels.gitlab_mr.requests.get") as get,
+            patch(
+                "air.channels.gitlab_mr.requests.post",
+                return_value=_response(201),
+            ) as post,
+        ):
+            ok = GitLabChannel(_config()).send(result)
+
+        self.assertTrue(ok)
+        get.assert_not_called()
+        post.assert_called_once()
         self.assertEqual(post.call_args.args[0], f"{MR_URL}/notes")
-        self.assertIn("需要保留的问题", post.call_args.kwargs["json"]["body"])
+        body = post.call_args.kwargs["json"]["body"]
+        self.assertIn("app.py:22", body)
+        self.assertIn("建议在异常分支补充 debug 日志", body)
+        meta = parse_mr_meta(body)
+        self.assertEqual(meta["kind"], "mr_note")
+        self.assertEqual(meta["findings"][0]["path"], "app.py")
+        self.assertEqual(meta["findings"][0]["line"], 22)
+
+    def test_over_round_limit_posts_reflection_banner_and_unresolved_summary(self) -> None:
+        unresolved = HistoricalMrComment(
+            discussion_id="d1",
+            note_id=10,
+            fingerprint="fp1",
+            file_path="src/auth.py",
+            line=15,
+            severity="major",
+            category="security",
+            title="未校验 token 签名",
+            body_excerpt="未校验 token 签名",
+            resolvable=True,
+            resolved=False,
+            round_number=1,
+            head_sha="sha111",
+            base_sha="base000",
+            pipeline_id="1",
+            created_at="",
+        )
+        mr_context = MrReviewContext(
+            round_number=4,
+            incremental_after_rounds=3,
+            review_mode="incremental",
+            last_reviewed_sha="aaa111112222",
+            current_base_sha="base000",
+            unresolved_comments=[unresolved],
+            effective_target=ReviewTarget(after_sha="bbb333334444"),
+        )
+        result = ReviewResult(comments=[
+            ReviewComment(body="新增逻辑缺少权限判断", severity="blocker"),
+        ])
+
+        with patch(
+            "air.channels.gitlab_mr.requests.post",
+            return_value=_response(201),
+        ) as post:
+            ok = GitLabChannel(_config()).send(result, mr_context=mr_context)
+
+        self.assertTrue(ok)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].args[0], f"{MR_URL}/discussions")
+        self.assertEqual(post.call_args_list[1].args[0], f"{MR_URL}/notes")
+        note_body = post.call_args_list[1].kwargs["json"]["body"]
+        self.assertIn("第 4 轮审查提醒（已超过 3 轮）", note_body)
+        self.assertIn("aaa11111..bbb33333", note_body)
+        self.assertIn("重要问题 **1** 条", note_body)
+        self.assertIn("小问题 **0** 条", note_body)
+        self.assertIn("已有待处理问题 **1** 条", note_body)
+        self.assertIn("`src/auth.py:15` 未校验 token 签名（第 1 轮提出）", note_body)
+
+    def test_skips_mr_comment_when_no_findings_even_over_round_limit(self) -> None:
+        mr_context = MrReviewContext(round_number=4, incremental_after_rounds=3)
+        with patch("air.channels.gitlab_mr.requests.post") as post:
+            ok = GitLabChannel(_config()).send(
+                ReviewResult(body="LGTM", comments=[]),
+                mr_context=mr_context,
+            )
+
+        self.assertFalse(ok)
+        post.assert_not_called()
+
+    def test_fetches_paginated_mr_discussions_pipelines_and_jobs(self) -> None:
+        page1 = Mock(status_code=200, text="", headers={"X-Next-Page": "2"})
+        page1.json.return_value = [{"id": "d1"}]
+        page2 = Mock(status_code=200, text="", headers={"X-Next-Page": ""})
+        page2.json.return_value = [{"id": "d2"}]
+        pipelines_resp = Mock(status_code=200, text="", headers={})
+        pipelines_resp.json.return_value = [{"id": 10, "status": "success"}]
+        mr_info_resp = _response(200, {"title": "Fix bug", "description": "details"})
+        jobs_resp = _response(200, [{"name": "build"}, {"name": "ai-code-review"}])
+
+        channel = GitLabChannel(_config())
+        with patch(
+            "air.channels.gitlab_mr.requests.get",
+            side_effect=[mr_info_resp, page1, page2, pipelines_resp, jobs_resp],
+        ) as get:
+            mr_info = channel.fetch_mr_info()
+            discussions = channel.fetch_mr_discussions()
+            pipelines = channel.fetch_mr_pipelines()
+            jobs = channel.fetch_pipeline_succeeded_job_names(10)
+
+        self.assertEqual(mr_info, {"title": "Fix bug", "description": "details"})
+        self.assertEqual(discussions, [{"id": "d1"}, {"id": "d2"}])
+        self.assertEqual(pipelines, [{"id": 10, "status": "success"}])
+        self.assertEqual(jobs, {"build", "ai-code-review"})
+        self.assertEqual(get.call_count, 5)
 
     def test_returns_false_when_note_request_fails(self) -> None:
         with patch(

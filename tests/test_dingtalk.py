@@ -8,6 +8,7 @@ from air.channels.gitlab_issues import IssueRef, IssueSyncReport
 from air.config import AppConfig
 from air.contacts import AtResult
 from air.models import ReviewComment, ReviewLine, ReviewResult
+from air.mr_review import HistoricalMrComment, MrReviewContext
 from air.target import CommitInfo, ReviewTarget
 
 
@@ -389,6 +390,116 @@ class DingtalkMessageFormatTest(unittest.TestCase):
         webhook_payload = post.call_args.kwargs["json"]
         self.assertEqual(webhook_payload["at"], {"isAtAll": False, "atUserIds": ["u1"]})
         self.assertIn("@u1", webhook_payload["markdown"]["text"])
+
+    def test_formats_mr_incremental_reflection_and_unresolved_issues(self) -> None:
+        unresolved = HistoricalMrComment(
+            discussion_id="d1",
+            note_id=10,
+            fingerprint="fp1",
+            file_path="src/OrderService.java",
+            line=42,
+            severity="major",
+            category="bug",
+            title="缺少空指针判空",
+            body_excerpt="缺少空指针判空",
+            resolvable=True,
+            resolved=False,
+            round_number=2,
+            head_sha="sha222",
+            base_sha="base000",
+            pipeline_id="2",
+            created_at="",
+        )
+        mr_context = MrReviewContext(
+            round_number=4,
+            incremental_after_rounds=3,
+            review_mode="incremental",
+            last_reviewed_sha="111122223333",
+            unresolved_comments=[unresolved],
+            effective_target=ReviewTarget(after_sha="aaaabbbbcccc"),
+        )
+        target = ReviewTarget(after_sha="aaaabbbbcccc")
+        result = ReviewResult(
+            comments=[ReviewComment(body="新增分支未处理超时", severity="major", category="reliability")],
+            files_reviewed=1,
+            elapsed="20s",
+        )
+
+        message = _format_message(
+            result,
+            target,
+            "crm/argus",
+            gitlab_project_url="https://gitlab.example.com/crm/argus",
+            merge_request_iid="34",
+            mr_context=mr_context,
+        )
+
+        self.assertIn("第 4 轮 MR 审查 · 增量（11112222..aaaabbbb）", message)
+        self.assertIn("已连续审查超 3 轮，建议暂停局部修补、反思整体思路或转人工评审", message)
+        self.assertIn("已有未解决问题 1 条", message)
+        self.assertIn("**已有待处理问题（历史未解决）**", message)
+        self.assertIn("`src/OrderService.java:42` 缺少空指针判空（第 2 轮）", message)
+        self.assertIn("[查看 MR 完整审查 →](https://gitlab.example.com/crm/argus/-/merge_requests/34)", message)
+
+    def test_formats_skip_no_changes_with_and_without_unresolved_threads(self) -> None:
+        target = ReviewTarget(after_sha="aaaabbbbcccc")
+        result = ReviewResult(comments=[], files_reviewed=0)
+
+        ctx_clean = MrReviewContext(
+            round_number=4,
+            incremental_after_rounds=3,
+            review_mode="skip_no_changes",
+            unresolved_comments=[],
+        )
+        msg_clean = _format_message(
+            result,
+            target,
+            "crm/argus",
+            gitlab_project_url="https://gitlab.example.com/crm/argus",
+            merge_request_iid="34",
+            mr_context=ctx_clean,
+        )
+        self.assertIn("第 4 轮 MR 审查 · 无新增代码改动（已跳过重复审查）", msg_clean)
+        self.assertIn("无新增代码改动，已跳过重复审查", msg_clean)
+        self.assertNotIn("已连续审查超 3 轮", msg_clean)
+        self.assertNotIn("查看 MR 完整审查", msg_clean)
+
+        unresolved = HistoricalMrComment(
+            discussion_id="d1",
+            note_id=10,
+            fingerprint="fp1",
+            file_path="app.py",
+            line=8,
+            severity="blocker",
+            category="security",
+            title="越权访问风险",
+            body_excerpt="越权访问风险",
+            resolvable=True,
+            resolved=False,
+            round_number=1,
+            head_sha="sha111",
+            base_sha="base000",
+            pipeline_id="1",
+            created_at="",
+        )
+        ctx_pending = MrReviewContext(
+            round_number=4,
+            incremental_after_rounds=3,
+            review_mode="skip_no_changes",
+            unresolved_comments=[unresolved],
+        )
+        msg_pending = _format_message(
+            result,
+            target,
+            "crm/argus",
+            gitlab_project_url="https://gitlab.example.com/crm/argus",
+            merge_request_iid="34",
+            mr_context=ctx_pending,
+        )
+        self.assertIn("已连续审查超 3 轮", msg_pending)
+        self.assertIn("无新增代码改动，已跳过重复审查 · 已有未解决问题 1 条", msg_pending)
+        self.assertIn("**已有待处理问题（历史未解决）**", msg_pending)
+        self.assertIn("[查看 MR 完整审查 →](https://gitlab.example.com/crm/argus/-/merge_requests/34)", msg_pending)
 
 
 if __name__ == "__main__":

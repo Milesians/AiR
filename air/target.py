@@ -151,6 +151,46 @@ def _git(*args: str, work_dir: str | None = None) -> subprocess.CompletedProcess
     return subprocess.run(cmd, capture_output=True, text=True, cwd=work_dir, check=True)
 
 
+def _git_probe(*args: str, work_dir: str | None = None) -> subprocess.CompletedProcess[str] | None:
+    """运行只读 git 检查命令（不抛异常）"""
+    cmd = ["git", "-c", "safe.directory=*", *args]
+    logger.debug("执行检查命令：%s", " ".join(cmd))
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, cwd=work_dir, check=False)
+    except OSError as exc:
+        logger.debug("执行 git 检查失败：%s", exc)
+        return None
+
+
+def _git_commit_exists(sha: str, work_dir: str | None = None) -> bool:
+    """检查给定 commit SHA 是否存在于本地仓库"""
+    cleaned = sha.strip()
+    if not cleaned:
+        return False
+    proc = _git_probe("cat-file", "-e", f"{cleaned}^{{commit}}", work_dir=work_dir)
+    return proc is not None and proc.returncode == 0
+
+
+def _git_is_ancestor(ancestor: str, descendant: str, work_dir: str | None = None) -> bool:
+    """检查 ancestor 是否为 descendant 的祖先提交"""
+    anc = ancestor.strip()
+    desc = descendant.strip()
+    if not anc or not desc:
+        return False
+    proc = _git_probe("merge-base", "--is-ancestor", anc, desc, work_dir=work_dir)
+    return proc is not None and proc.returncode == 0
+
+
+def _git_diff_has_changes(before_sha: str, after_sha: str, work_dir: str | None = None) -> bool:
+    """检查两个提交区间之间是否存在实际文件改动"""
+    before = before_sha.strip()
+    after = after_sha.strip()
+    if not before or not after or before == after:
+        return False
+    proc = _git_probe("diff", "--name-only", f"{before}..{after}", work_dir=work_dir)
+    return proc is not None and proc.returncode == 0 and bool(proc.stdout.strip())
+
+
 def _git_log_range(before_sha: str, after_sha: str, work_dir: str | None = None) -> list[str]:
     """通过 git log 获取两个 SHA 之间的 commit 列表（从旧到新）"""
     try:

@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
 import requests
@@ -15,6 +15,9 @@ from air.config import AppConfig, NotifyLevel
 from air.contacts import AtResult, Contact, parse_contacts, resolve_at
 from air.models import ReviewComment, ReviewResult, ReviewSeverity, meets_severity
 from air.target import CommitInfo, ReviewTarget
+
+if TYPE_CHECKING:
+    from air.mr_review import HistoricalMrComment, MrReviewContext
 
 logger = logging.getLogger(__name__)
 
@@ -129,13 +132,25 @@ def _format_commit_line(ci: CommitInfo, gitlab_project_url: str = "") -> str:
     return line
 
 
-def _format_stats_line(result: ReviewResult) -> str:
+def _format_stats_line(
+    result: ReviewResult,
+    mr_context: "MrReviewContext | None" = None,
+) -> str:
     """渲染审查结论与非零级别统计行"""
+    if mr_context is not None and mr_context.review_mode == "skip_no_changes":
+        base = "无新增代码改动，已跳过重复审查"
+        if mr_context.unresolved_comments:
+            return f"{base} · 已有未解决问题 {len(mr_context.unresolved_comments)} 条"
+        return base
+
     meta: list[str] = []
     if result.files_reviewed is not None:
         meta.append(f"{result.files_reviewed} 个文件")
     if result.elapsed.strip():
         meta.append(result.elapsed.strip())
+    if mr_context is not None and mr_context.unresolved_comments:
+        meta.append(f"已有未解决问题 {len(mr_context.unresolved_comments)} 条")
+
     if not result.comments:
         return f"审查通过，未发现问题 · {' · '.join(meta)}" if meta else "审查通过，未发现问题"
 
@@ -275,6 +290,41 @@ def _format_issue_section(issue_report: IssueSyncReport) -> str:
     return "  \n".join(lines)
 
 
+def _format_mr_round_line(
+    mr_context: "MrReviewContext",
+    target: ReviewTarget,
+) -> str:
+    """渲染 MR 审查轮次与范围模式"""
+    if mr_context.review_mode == "skip_no_changes":
+        return f"第 {mr_context.round_number} 轮 MR 审查 · 无新增代码改动（已跳过重复审查）"
+    if mr_context.review_mode == "incremental" and mr_context.last_reviewed_sha:
+        head = mr_context.effective_target.after_sha or target.after_sha
+        return (
+            f"第 {mr_context.round_number} 轮 MR 审查 · "
+            f"增量（{mr_context.last_reviewed_sha[:8]}..{head[:8]}）"
+        )
+    if mr_context.fallback_reason:
+        return f"第 {mr_context.round_number} 轮 MR 审查 · 回退全量（{mr_context.fallback_reason}）"
+    return f"第 {mr_context.round_number} 轮 MR 审查 · 全量"
+
+
+def _format_unresolved_section(unresolved: list["HistoricalMrComment"]) -> str:
+    """构建 MR 历史未解决线程汇总段落"""
+    shown = unresolved[:5]
+    lines = ["**已有待处理问题（历史未解决）**"]
+    for item in shown:
+        loc = item.file_path or "(全局)"
+        if item.line:
+            loc = f"{loc}:{item.line}"
+        round_label = f"第 {item.round_number} 轮" if item.round_number > 0 else "历史轮次"
+        title = item.title or item.body_excerpt or "(无标题)"
+        lines.append(f"- `{loc}` {title}（{round_label}）")
+    overflow = len(unresolved) - len(shown)
+    if overflow > 0:
+        lines.append(f"- 其余 {overflow} 条历史未解决问题请前往 MR 查看")
+    return "  \n".join(lines)
+
+
 def _format_report_link(
     gitlab_project_url: str,
     target: ReviewTarget,
@@ -303,6 +353,7 @@ def _format_message(
     gitlab_project_url: str = "",
     merge_request_iid: str = "",
     notify_min_severity: NotifyLevel = "all",
+    mr_context: "MrReviewContext | None" = None,
 ) -> str:
     """渲染适配钉钉 Markdown 的紧凑、层次分明审查消息"""
     severity = _highest_severity(result)
@@ -319,6 +370,14 @@ def _format_message(
         if overflow > 0:
             quote_lines.append(f"其余 {overflow} 个提交已折叠（共 {len(target.commit_infos)} 个）")
 
+    if mr_context is not None:
+        quote_lines.append(_format_mr_round_line(mr_context, target))
+        if mr_context.is_over_round_limit and (result.comments or mr_context.unresolved_comments):
+            quote_lines.append(
+                f"⚠️ 已连续审查超 {mr_context.incremental_after_rounds} 轮，"
+                "建议暂停局部修补、反思整体思路或转人工评审"
+            )
+
     # 判断是否为自定义自由正文（非 OCR 空结果），避免无评论的纯文本调用被覆盖
     raw_body = result.body.strip()
     is_custom_body = (
@@ -328,7 +387,7 @@ def _format_message(
         and not raw_body.startswith("## Code Review 摘要")
     )
     if not is_custom_body:
-        quote_lines.append(_format_stats_line(result))
+        quote_lines.append(_format_stats_line(result, mr_context=mr_context))
 
     at_line = _collect_at_line(result, target, at, mentions, mention_by_id)
     if at_line:
@@ -365,11 +424,15 @@ def _format_message(
     elif is_custom_body:
         sections.append(raw_body)
 
+    if mr_context is not None and mr_context.unresolved_comments:
+        sections.append("---")
+        sections.append(_format_unresolved_section(mr_context.unresolved_comments))
+
     if issue_report and issue_report.has_changes:
         sections.append("---")
         sections.append(_format_issue_section(issue_report))
 
-    if result.comments:
+    if result.comments or (mr_context is not None and mr_context.unresolved_comments):
         report_link = _format_report_link(
             gitlab_project_url=gitlab_project_url,
             target=target,
@@ -413,6 +476,8 @@ class DingtalkChannel:
         result: ReviewResult,
         target: ReviewTarget,
         issue_report: IssueSyncReport | None = None,
+        *,
+        mr_context: "MrReviewContext | None" = None,
     ) -> bool:
         self.last_card_track_id = None
         if not result.should_notify:
@@ -444,6 +509,7 @@ class DingtalkChannel:
                 gitlab_project_url=self.config.gitlab_project_url,
                 merge_request_iid=self.config.gitlab_merge_request_iid,
                 notify_min_severity=self.config.notify_min_severity,
+                mr_context=mr_context,
             )
             if self.config.dingtalk_card_template_id:
                 track_id = app_client.send_group_card(
@@ -505,6 +571,7 @@ class DingtalkChannel:
             gitlab_project_url=self.config.gitlab_project_url,
             merge_request_iid=self.config.gitlab_merge_request_iid,
             notify_min_severity=self.config.notify_min_severity,
+            mr_context=mr_context,
         )
         logger.debug("钉钉消息完整内容：\n%s", content)
 

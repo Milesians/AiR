@@ -181,6 +181,48 @@ class AppConfigTest(unittest.TestCase):
         self.assertEqual(config.dingtalk_dept_ids, ["666006008", "100751040"])
         self.assertEqual(config.dingtalk_fallback_user_ids, ["u1", "u2"])
 
+    def test_loads_mr_round_control_defaults_and_overrides(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            default_cfg = AppConfig()
+
+        self.assertEqual(default_cfg.mr_incremental_after_rounds, 3)
+        self.assertTrue(default_cfg.mr_default_rule_enabled)
+        self.assertEqual(default_cfg.mr_ignore_minor_categories, ["style"])
+        self.assertFalse(default_cfg.gitlab_mr_configured)
+
+        with patch.dict(
+            os.environ,
+            {
+                "CI_API_V4_URL": "https://gitlab.example.com/api/v4",
+                "GITLAB_TOKEN": "tok",
+                "CI_PROJECT_ID": "12",
+                "CI_MERGE_REQUEST_IID": "34",
+                "CI_PIPELINE_ID": "999",
+                "CI_JOB_NAME": "ai-code-review",
+                "AIR_MR_INCREMENTAL_AFTER_ROUNDS": "5",
+                "AIR_MR_DEFAULT_RULE": "false",
+                "AIR_MR_IGNORE_MINOR_CATEGORIES": "style, documentation",
+            },
+            clear=True,
+        ):
+            cfg = AppConfig()
+
+        self.assertTrue(cfg.gitlab_mr_configured)
+        self.assertEqual(cfg.gitlab_pipeline_id, "999")
+        self.assertEqual(cfg.gitlab_job_name, "ai-code-review")
+        self.assertEqual(cfg.mr_incremental_after_rounds, 5)
+        self.assertFalse(cfg.mr_default_rule_enabled)
+        self.assertEqual(cfg.mr_ignore_minor_categories, ["style", "documentation"])
+
+        for disabled_val in ("", "none", "false"):
+            with patch.dict(
+                os.environ,
+                {"AIR_MR_IGNORE_MINOR_CATEGORIES": disabled_val},
+                clear=True,
+            ):
+                disabled_cfg = AppConfig()
+            self.assertEqual(disabled_cfg.mr_ignore_minor_categories, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -255,6 +255,47 @@ def parse_ocr_payload(
     )
 
 
+def rebuild_review_result(
+    result: ReviewResult,
+    comments: list[ReviewComment],
+    notify_min_severity: NotifyLevel = "all",
+) -> ReviewResult:
+    """在过滤评论后重建 ReviewResult 摘要与通知标记"""
+    if notify_min_severity == "all":
+        should_notify = True
+    else:
+        should_notify = any(
+            meets_severity(comment.severity, notify_min_severity)
+            for comment in comments
+        )
+    summary_dict: dict[str, Any] = {}
+    if result.files_reviewed is not None:
+        summary_dict["files_reviewed"] = result.files_reviewed
+    if result.elapsed:
+        summary_dict["elapsed"] = result.elapsed
+    body = _render_summary_body(comments, summary_dict, notify_min_severity)
+    return result.model_copy(
+        update={
+            "comments": comments,
+            "body": body,
+            "should_notify": should_notify,
+        }
+    )
+
+
+def resolve_default_mr_rule_path() -> str:
+    """解析内置 MR 审查规则文件 rules/mr-review.json"""
+    candidates = (
+        Path(__file__).resolve().parent.parent / "rules" / "mr-review.json",
+        Path("/app/rules/mr-review.json"),
+        Path.cwd() / "rules" / "mr-review.json",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
 def _build_temp_ocr_config(config: AppConfig) -> dict[str, Any]:
     """根据环境变量构造隔离的 ~/.opencodereview/config.json"""
     protocol = config.ocr_llm_protocol or "openai"
@@ -290,7 +331,13 @@ class OcrReviewer:
     def __init__(self, config: AppConfig):
         self.config = config
 
-    def build_command(self, target: ReviewTarget, output_path: Path) -> list[str]:
+    def build_command(
+        self,
+        target: ReviewTarget,
+        output_path: Path,
+        *,
+        background_file: Path | None = None,
+    ) -> list[str]:
         """构造 ocr review CLI 命令参数"""
         cmd = [
             self.config.ocr_bin,
@@ -313,8 +360,14 @@ class OcrReviewer:
         else:
             raise ValueError("ReviewTarget 缺少可审查的 commit SHA")
 
-        if self.config.ocr_rule_path:
-            cmd.extend(["--rule", self.config.ocr_rule_path])
+        rule_path = self.config.ocr_rule_path
+        if not rule_path and self.config.gitlab_merge_request_iid and self.config.mr_default_rule_enabled:
+            rule_path = resolve_default_mr_rule_path()
+
+        if rule_path:
+            cmd.extend(["--rule", rule_path])
+        if background_file is not None:
+            cmd.extend(["--background-file", str(background_file)])
         if self.config.ocr_effort:
             cmd.extend(["--effort", self.config.ocr_effort])
         if self.config.ocr_timeout_minutes > 0:
@@ -341,7 +394,7 @@ class OcrReviewer:
         env["GIT_CONFIG_VALUE_0"] = "*"
         return env
 
-    def review(self, target: ReviewTarget) -> ReviewResult:
+    def review(self, target: ReviewTarget, *, background_text: str = "") -> ReviewResult:
         """调用外部 ocr CLI 执行代码审查并返回结构化 ReviewResult"""
         with tempfile.TemporaryDirectory(prefix="air-ocr-") as tmp_dir:
             tmp_path = Path(tmp_dir)
@@ -359,7 +412,13 @@ class OcrReviewer:
                 )
                 cfg_file.chmod(0o600)
 
-            cmd = self.build_command(target, output_path)
+            background_file: Path | None = None
+            cleaned_background = background_text.strip()
+            if cleaned_background:
+                background_file = tmp_path / "mr-background.md"
+                background_file.write_text(cleaned_background, encoding="utf-8")
+
+            cmd = self.build_command(target, output_path, background_file=background_file)
             logger.info("调用 OCR 执行代码审查：%s", " ".join(cmd))
 
             try:

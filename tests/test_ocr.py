@@ -302,6 +302,70 @@ class OcrReviewerTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "provider error"):
                 OcrReviewer(config).review(target)
 
+    def test_uses_default_mr_rule_only_in_mr_mode_unless_overridden(self) -> None:
+        target = ReviewTarget(commits=["abc123"], after_sha="abc123")
+
+        # 非 MR 模式不自动注入 mr-review.json
+        with patch.dict(os.environ, {}, clear=True):
+            non_mr_cfg = AppConfig(work_dir="/repo/argus", ocr_bin="ocr")
+        non_mr_cmd = OcrReviewer(non_mr_cfg).build_command(target, Path("/tmp/out.json"))
+        self.assertNotIn("--rule", non_mr_cmd)
+
+        # MR 模式默认注入 rules/mr-review.json
+        with patch.dict(os.environ, {"CI_MERGE_REQUEST_IID": "12"}, clear=True):
+            mr_cfg = AppConfig(work_dir="/repo/argus", ocr_bin="ocr")
+        mr_cmd = OcrReviewer(mr_cfg).build_command(target, Path("/tmp/out.json"))
+        self.assertIn("--rule", mr_cmd)
+        self.assertTrue(mr_cmd[mr_cmd.index("--rule") + 1].endswith("mr-review.json"))
+
+        # 显式指定规则优先于默认 MR 规则
+        with patch.dict(
+            os.environ,
+            {"CI_MERGE_REQUEST_IID": "12", "AIR_OCR_RULE": "/custom/rule.json"},
+            clear=True,
+        ):
+            custom_cfg = AppConfig(work_dir="/repo/argus", ocr_bin="ocr")
+        custom_cmd = OcrReviewer(custom_cfg).build_command(target, Path("/tmp/out.json"))
+        self.assertEqual(custom_cmd[custom_cmd.index("--rule") + 1], "/custom/rule.json")
+
+        # AIR_MR_DEFAULT_RULE=false 关闭默认规则
+        with patch.dict(
+            os.environ,
+            {"CI_MERGE_REQUEST_IID": "12", "AIR_MR_DEFAULT_RULE": "false"},
+            clear=True,
+        ):
+            disabled_cfg = AppConfig(work_dir="/repo/argus", ocr_bin="ocr")
+        disabled_cmd = OcrReviewer(disabled_cfg).build_command(target, Path("/tmp/out.json"))
+        self.assertNotIn("--rule", disabled_cmd)
+
+    def test_passes_background_file_during_review_and_cleans_temp_file(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            config = AppConfig(work_dir="/repo/argus", ocr_bin="ocr")
+        target = ReviewTarget(commits=["abc123"], after_sha="abc123")
+        captured_bg_path: Path | None = None
+        captured_bg_content = ""
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal captured_bg_path, captured_bg_content
+            bg_idx = cmd.index("--background-file") + 1
+            captured_bg_path = Path(cmd[bg_idx])
+            captured_bg_content = captured_bg_path.read_text(encoding="utf-8")
+
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_text(
+                json.dumps({"summary": {"files_reviewed": 1}, "comments": []}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("air.ocr.subprocess.run", side_effect=fake_run):
+            OcrReviewer(config).review(target, background_text="## MR 目标\n测试背景")
+
+        self.assertIsNotNone(captured_bg_path)
+        assert captured_bg_path is not None
+        self.assertEqual(captured_bg_content, "## MR 目标\n测试背景")
+        self.assertFalse(captured_bg_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

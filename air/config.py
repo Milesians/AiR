@@ -61,6 +61,17 @@ def _env_csv(key: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _env_csv_with_default(key: str, default: list[str]) -> list[str]:
+    """从环境变量解析逗号分隔的小写列表；未设置时返回默认值，显式清空或关闭时返回空列表"""
+    raw_env = os.getenv(key)
+    if raw_env is None:
+        return list(default)
+    raw = raw_env.strip()
+    if not raw or raw.lower() in {"none", "off", "false"}:
+        return []
+    return [item.strip().lower() for item in raw.split(",") if item.strip()]
+
+
 def _env_severity(key: str, default: ReviewSeverity = "major") -> ReviewSeverity:
     """从环境变量解析严重级别阈值"""
     raw = os.getenv(key, "").strip().lower()
@@ -219,6 +230,23 @@ class AppConfig:
     gitlab_merge_request_iid: str = field(
         default_factory=lambda: os.getenv("CI_MERGE_REQUEST_IID", "").strip()
     )
+    gitlab_pipeline_id: str = field(
+        default_factory=lambda: os.getenv("CI_PIPELINE_ID", "").strip()
+    )
+    gitlab_job_name: str = field(
+        default_factory=lambda: os.getenv("CI_JOB_NAME", "").strip()
+    )
+
+    # MR 轮次控制与噪音过滤
+    mr_incremental_after_rounds: int = field(
+        default_factory=lambda: _env_non_negative_int("AIR_MR_INCREMENTAL_AFTER_ROUNDS", 3)
+    )
+    mr_default_rule_enabled: bool = field(
+        default_factory=lambda: _env_bool("AIR_MR_DEFAULT_RULE", True)
+    )
+    mr_ignore_minor_categories: list[str] = field(
+        default_factory=lambda: _env_csv_with_default("AIR_MR_IGNORE_MINOR_CATEGORIES", ["style"])
+    )
 
     # GitLab Issue 看板闭环
     gitlab_issue_enabled: bool = field(default_factory=_resolve_gitlab_issue_enabled)
@@ -325,6 +353,12 @@ class AppConfig:
             _mask(self.gitlab_token),
         )
         logger.info(
+            "MR 轮次策略：incremental_after_rounds=%d, default_rule=%s, ignore_minor_categories=%s",
+            self.mr_incremental_after_rounds,
+            self.mr_default_rule_enabled,
+            self.mr_ignore_minor_categories or "(无)",
+        )
+        logger.info(
             "GitLab Issue 配置：enabled=%s, issue_project_id=%s, min_severity=%s, token=%s",
             self.gitlab_issue_enabled,
             self.gitlab_issue_project_id or "(未设置)",
@@ -355,6 +389,16 @@ class AppConfig:
     def dingtalk_app_group_configured(self) -> bool:
         """钉钉企业内部应用群通知是否已配置"""
         return self.dingtalk_app_configured and bool(self.dingtalk_open_conversation_id)
+
+    @property
+    def gitlab_mr_configured(self) -> bool:
+        """GitLab MR 读写闭环是否具备完整配置"""
+        return bool(
+            self.gitlab_merge_request_iid
+            and self.gitlab_api_url
+            and self.gitlab_token
+            and self.gitlab_project_id
+        )
 
     @property
     def gitlab_issue_configured(self) -> bool:

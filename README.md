@@ -33,6 +33,12 @@
 
 > `CI_COMMIT_SHA`、`CI_COMMIT_BEFORE_SHA`、`CI_MERGE_REQUEST_DIFF_BASE_SHA`、`CI_API_V4_URL`、`CI_PROJECT_ID`、`CI_PROJECT_URL`、`CI_MERGE_REQUEST_PROJECT_ID`、`CI_MERGE_REQUEST_IID` 由 GitLab 自动注入。`CI_JOB_TOKEN` 不具备写权限，不能替代 `GITLAB_TOKEN`。
 
+### MR 轮次控制与合入卡点建议
+
+- **前 3 轮全量，第 4 轮起增量**：前 3 轮审查全量 `CI_MERGE_REQUEST_DIFF_BASE_SHA..CI_COMMIT_SHA`；当同一 MR 触发超过 `AIR_MR_INCREMENTAL_AFTER_ROUNDS`（默认 `3`）轮时，第 4 轮起自动收敛为 `LAST_REVIEWED_SHA..CI_COMMIT_SHA` 仅审查新增改动，并在 MR 与钉钉消息中提醒暂停修补、反思整体思路（若发生变基、强推或合入目标分支则安全回退全量审查）。
+- **历史意见去重与噪音过滤**：自动读取 MR 历史 AiR 线程及作者回复（包括“误报/故意/忽略”等说明），通过 `--background-file` 注入上下文并结合确定性指纹去重；默认开启 `rules/mr-review.json` 聚焦目标达成、契约兼容与回归风险，并过滤 `minor` 级别的 `style` 噪音。
+- **问题分级与合入卡点**：`blocker` / `major` 重要问题统一发布为可 Resolve 的 GitLab Discussion 线程（含定位失败兜底），建议在 GitLab 仓库 **Settings → Merge requests → Merge checks** 开启 **All threads must be resolved**，未处理完无法合入；`minor` 小问题汇总为单条非阻塞 Note；已有未解决线程仅做汇总提示，不重复创建。
+
 ---
 
 ### 第二步：在 `.gitlab-ci.yml` 中添加审查 Job
@@ -111,13 +117,14 @@ air/
 ├── models.py              # 核心模型与 OCR 严重度映射
 ├── target.py              # Git 提交范围与变更文件解析
 ├── ocr.py                 # OpenCodeReview (ocr) CLI 适配器
+├── mr_review.py           # MR 多轮增量审查、去重与背景构造
 ├── contacts.py            # 提交人联系人解析
 └── channels/
     ├── gitlab_mr.py       # GitLab MR 行内评论渠道
     ├── gitlab_issues.py   # GitLab Issue 建单与指纹去重渠道
     ├── dingtalk.py        # 钉钉推送门面（企业群卡片优先 + Webhook 兜底）
     └── dingtalk_app.py    # 钉钉企业内部应用 API 与通讯录 @人
-rules/                     # 团队自定义 OCR 规则存放目录
+rules/                     # 团队自定义 OCR 规则存放目录（含 mr-review.json）
 docker/Dockerfile          # 极简 CI 镜像（python:3.13-slim-trixie + ocr + air）
 tests/                     # 单元测试
 ```
@@ -141,6 +148,9 @@ tests/                     # 单元测试
 | `AIR_NOTIFY_MIN_SEVERITY` | `all` | 触发钉钉通知门槛：`all`（默认，每次都发不静默）/ `minor` / `major` / `blocker` |
 | `AIR_ISSUE_MIN_SEVERITY` | `major` | 触发 GitLab Issue 建单的最低严重级别 |
 | `GITLAB_TOKEN` | — | GitLab Access Token（需 `api` 权限） |
+| `AIR_MR_INCREMENTAL_AFTER_ROUNDS` | `3` | MR 连续审查超过该轮次后切为增量审查（第 4 轮起生效；`0` 表示关闭） |
+| `AIR_MR_DEFAULT_RULE` | `true` | MR 模式下未指定 `--rule` / `AIR_OCR_RULE` 时自动使用内置 `rules/mr-review.json` |
+| `AIR_MR_IGNORE_MINOR_CATEGORIES` | `style` | MR 模式下忽略的 `minor` 类别（逗号分隔；空值或 `none` 表示不过滤） |
 | `AIR_GITLAB_ISSUE_ENABLED` | 自动 | 检测到 `CI_API_V4_URL` + Token + 项目 ID 时自动开启 |
 | `AIR_ISSUE_PROJECT_ID` / `AIR_ISSUE_TOKEN` | 复用当前项目 | 可选：将 Issue 集中落到独立看板仓库 |
 | `DINGTALK_CLIENT_ID` / `DINGTALK_CLIENT_SECRET` / `DINGTALK_OPEN_CONVERSATION_ID` | — | 钉钉企业内部应用群通知与通讯录自动 `@人` |
