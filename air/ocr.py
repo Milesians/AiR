@@ -21,6 +21,9 @@ from air.target import ReviewTarget
 logger = logging.getLogger(__name__)
 
 _CUSTOM_PROVIDER_NAME = "air-env"
+_MAX_OCR_ERROR_DETAIL_CHARS = 4000
+_OCR_ERROR_HEAD_CHARS = 800
+_OCR_ERROR_TAIL_CHARS = 3000
 _SEVERITY_LABELS: dict[ReviewSeverity, str] = {
     "blocker": "🔴 BLOCKER",
     "major": "🟠 MAJOR",
@@ -325,6 +328,88 @@ def _build_temp_ocr_config(config: AppConfig) -> dict[str, Any]:
     return ocr_cfg
 
 
+def _truncate_preserving_tail(text: str, max_chars: int = _MAX_OCR_ERROR_DETAIL_CHARS) -> str:
+    """保留失败输出首尾关键上下文，避免 ocr 末尾的 Error 信息被前段 JSON 截断"""
+    if len(text) <= max_chars:
+        return text
+    head = text[:_OCR_ERROR_HEAD_CHARS].rstrip()
+    tail = text[-_OCR_ERROR_TAIL_CHARS:].lstrip()
+    omitted = len(text) - len(head) - len(tail)
+    if omitted <= 0:
+        return text
+    return f"{head}\n... (已省略 {omitted} 字符，完整输出见上方错误日志) ...\n{tail}"
+
+
+def _extract_failed_output_summary(output_path: Path, *, has_retry_report_in_logs: bool) -> str:
+    """在临时目录清理前提取 ocr-result.json 中的失败诊断字段"""
+    if not output_path.is_file():
+        return ""
+    try:
+        raw = output_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return f"结果文件：{raw}"
+
+    if not isinstance(payload, dict):
+        return f"结果文件：{raw}"
+
+    parts: list[str] = []
+    if error := str(payload.get("error") or "").strip():
+        parts.append(f"error={error}")
+    if message := str(payload.get("message") or "").strip():
+        parts.append(f"message={message}")
+    if (retry_report := payload.get("retry_report")) and not has_retry_report_in_logs:
+        parts.append(f"retry_report={json.dumps(retry_report, ensure_ascii=False)}")
+    if not parts:
+        return ""
+    return "结果文件诊断：" + "; ".join(parts)
+
+
+def _format_ocr_failure_detail(
+    stderr: str,
+    stdout: str,
+    output_path: Path,
+    returncode: int,
+) -> str:
+    """汇总 ocr 非零退出时的完整错误信息并记录 ERROR 日志"""
+    clean_stderr = stderr.strip()
+    clean_stdout = stdout.strip()
+
+    if clean_stderr:
+        for line in clean_stderr.splitlines():
+            logger.error("[ocr stderr] %s", line)
+    if clean_stdout:
+        for line in clean_stdout.splitlines():
+            logger.error("[ocr stdout] %s", line)
+
+    has_retry_report = '"retry_report"' in clean_stderr or '"retry_report"' in clean_stdout
+    output_summary = _extract_failed_output_summary(
+        output_path,
+        has_retry_report_in_logs=has_retry_report,
+    )
+    if output_summary:
+        logger.error("[ocr output] %s", output_summary)
+
+    parts: list[str] = []
+    if clean_stderr:
+        parts.append(clean_stderr)
+    if clean_stdout and clean_stdout != clean_stderr:
+        parts.append(f"[stdout]\n{clean_stdout}")
+    if output_summary:
+        parts.append(output_summary)
+
+    combined = "\n".join(parts).strip()
+    if not combined:
+        return f"exit={returncode}"
+    return _truncate_preserving_tail(combined)
+
+
 class OcrReviewer:
     """OpenCodeReview (ocr) CLI 审查适配器"""
 
@@ -434,13 +519,18 @@ class OcrReviewer:
                     f"未找到 ocr 可执行文件（{self.config.ocr_bin}），请确认已安装 OpenCodeReview CLI"
                 ) from exc
 
+            if proc.returncode != 0:
+                detail = _format_ocr_failure_detail(
+                    proc.stderr,
+                    proc.stdout,
+                    output_path,
+                    proc.returncode,
+                )
+                raise RuntimeError(f"OCR 审查执行失败（exit={proc.returncode}）：{detail}")
+
             if proc.stderr.strip():
                 for line in proc.stderr.strip().splitlines():
                     logger.debug("[ocr] %s", line)
-
-            if proc.returncode != 0:
-                detail = (proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}")[:500]
-                raise RuntimeError(f"OCR 审查执行失败（exit={proc.returncode}）：{detail}")
 
             if not output_path.exists():
                 raise RuntimeError(f"OCR 执行成功但未生成结果文件：{output_path}")

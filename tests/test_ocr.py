@@ -302,6 +302,94 @@ class OcrReviewerTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "provider error"):
                 OcrReviewer(config).review(target)
 
+    def test_review_preserves_trailing_error_and_output_diagnostics_on_failure(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            config = AppConfig(ocr_bin="ocr")
+        target = ReviewTarget(commits=["abc123"], after_sha="abc123")
+
+        failure_json = json.dumps(
+            {
+                "status": "failed",
+                "llm": {"provider": "air-env", "model": "deepseek-v4.1-flash-1214"},
+                "summary": {
+                    "files_reviewed": 3,
+                    "comments": 0,
+                    "total_tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "elapsed": "17s",
+                },
+                "tool_calls": {
+                    "total": 0,
+                    "by_tool": {},
+                    "failure": 0,
+                    "failure_by_tool": {},
+                    "failure_details": [],
+                },
+                "comments": None,
+                "session_id": "2cd13ba7-0000-0000-0000-000000000000",
+            },
+            indent=2,
+        )
+        stderr = (
+            "[ocr] Results written to /tmp/fake/ocr-result.json\n"
+            f"{failure_json}\n"
+            "Error: POST \"https://example.invalid/apps/anthropic/v1/messages\": 401 Unauthorized"
+        )
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_text(
+                json.dumps(
+                    {
+                        "status": "failed",
+                        "message": "authentication_error: invalid x-api-key",
+                        "retry_report": {"attempts": 5},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 1, stdout="extra stdout hint", stderr=stderr)
+
+        with (
+            patch("air.ocr.subprocess.run", side_effect=fake_run),
+            self.assertLogs("air.ocr", level="ERROR") as logs,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                OcrReviewer(config).review(target)
+
+        msg = str(ctx.exception)
+        self.assertIn("401 Unauthorized", msg)
+        self.assertIn("2cd13ba7-0000-0000-0000-000000000000", msg)
+        self.assertIn("extra stdout hint", msg)
+        self.assertIn("authentication_error: invalid x-api-key", msg)
+        self.assertIn('"attempts": 5', msg)
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("[ocr stderr] Error: POST", joined_logs)
+        self.assertIn("[ocr stdout] extra stdout hint", joined_logs)
+
+    def test_review_truncates_middle_when_failure_output_exceeds_limit(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            config = AppConfig(ocr_bin="ocr")
+        target = ReviewTarget(commits=["abc123"], after_sha="abc123")
+
+        long_middle = "x" * 5000
+        stderr = f"HEAD_CONTEXT\n{long_middle}\nError: FINAL_ROOT_CAUSE"
+        failed = subprocess.CompletedProcess(["ocr"], 1, stdout="", stderr=stderr)
+
+        with (
+            patch("air.ocr.subprocess.run", return_value=failed),
+            self.assertLogs("air.ocr", level="ERROR") as logs,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                OcrReviewer(config).review(target)
+
+        msg = str(ctx.exception)
+        self.assertIn("HEAD_CONTEXT", msg)
+        self.assertIn("Error: FINAL_ROOT_CAUSE", msg)
+        self.assertIn("已省略", msg)
+        self.assertIn(long_middle, "\n".join(logs.output))
+
     def test_uses_default_mr_rule_only_in_mr_mode_unless_overridden(self) -> None:
         target = ReviewTarget(commits=["abc123"], after_sha="abc123")
 
